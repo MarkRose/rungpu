@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-10)
 
 First public release. Rents a GPU machine from RunPod, Vast.ai, DigitalOcean, QuickPod or Amazon EC2, runs one command,
 brings the results back with checksum verification, and destroys the machine.
