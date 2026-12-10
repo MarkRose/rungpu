@@ -2159,7 +2159,9 @@ def _spec_hits(names, specs):
 def vast_candidates(a):
     """Vast offers as candidates, shaped like the RunPod ones: each --gpu spec's offers first
     (cheapest first), then with --fallback-any every other suitable offer by price."""
-    offers = vast_offers(a.cloud, a.count, a.max_price, a.disk, 0, a.min_cuda,
+    # --min-mem goes into the search itself: the search returns only the cheapest rows, so without it the
+    # cheap small cards fill the result and a dearer --gpu (an RTX 4090 under a $1 cap) is never seen.
+    offers = vast_offers(a.cloud, a.count, a.max_price, a.disk, getattr(a, "min_mem", 0) or 0, a.min_cuda,
                          getattr(a, "min_reliability", 0.95), getattr(a, "min_inet_down", 50), soft=True)
     specs = [a.gpu] if isinstance(a.gpu, str) else list(a.gpu)
     names = sorted({o.get("gpu_name") for o in offers if o.get("gpu_name")})
@@ -3297,7 +3299,7 @@ def main():
                        help="after the --gpu choices, accept any other suitable GPU that fits --max-price "
                             "(cheapest first; see --vendor/--min-mem/--avoid)")
         s.add_argument("--vendor", default="nvidia", help="vendor for --fallback-any (default nvidia)")
-        s.add_argument("--min-mem", type=int, default=0, metavar="GB", help="min VRAM for --fallback-any")
+        s.add_argument("--min-mem", type=int, default=0, metavar="GB", help="min VRAM for --fallback-any; on Vast also a filter of the offer search")
         s.add_argument("--avoid", action="append", metavar="SUBSTR",
                        help="skip GPU ids containing this in --fallback-any (default: MIG)")
         s.add_argument("--image", help="Docker image to run (required, except on DigitalOcean and EC2, which ignore it)")

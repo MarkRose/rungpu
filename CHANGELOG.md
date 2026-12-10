@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* Vast: `run` and `up` now send `--min-mem` with the offer search, as `gpus` already did. The search returns only the
+  cheapest offers, so under a high `--max-price` the small cards filled the result and a named `--gpu` such as an RTX 4090
+  was reported as "no candidate" although `gpus` listed it. Pass `--min-mem` to reach the larger cards.
+
 ## 0.1.0 (2026-12-10)
 
 First public release. Rents a GPU machine from RunPod, Vast.ai, DigitalOcean, QuickPod or Amazon EC2, runs one command,
