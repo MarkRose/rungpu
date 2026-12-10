@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Test and run output (rungpu run --out writes these wherever you point it)
+tests-run/
+results/
+*.log
+run.json
+
+# Local config and secrets: keys live in ~/.config/rungpu/, never in the tree
+*.key
+key
+.env
+.env.*
+*.pem
+*.secret
+credentials
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Vendor API spec snapshots are third-party documents: keep them out of the repo (see docs/api-specs.md)
+specs/
+*-openapi.*
+*-swagger.json

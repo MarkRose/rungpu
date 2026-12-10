@@ -1,0 +1,3460 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mark Rose
+"""rungpu - minimal multi-provider client (RunPod, Vast.ai, DigitalOcean, EC2, QuickPod) for throwaway GPU test machines.
+
+Safety model: every pod this tool creates is named "<prefix><task>-<timestamp>",
+where <prefix> must start with "rungpu-" (e.g. "rungpu-myproject-"). Every
+operation that lists, connects to or terminates pods ignores any pod whose name
+does not start with "rungpu-", so other pods on the account are never touched.
+
+API keys: one file per provider, ~/.config/rungpu/<provider>/key (runpod, vast, digitalocean,
+quickpod; one line each, mode 600, directories mode 700). Amazon EC2 uses whatever credentials the AWS
+SDK (boto3) finds; rungpu never reads them itself. No key is ever sent anywhere but its own API.
+Providers' APIs: see docs/api-specs.md. Licence: MIT, see LICENSE.
+"""
+import sys
+if sys.version_info < (3, 11):          # datetime.fromisoformat reads every timestamp form the provider APIs return only from 3.11 (developed on 3.14)
+    sys.exit("rungpu needs Python 3.11 or newer (found %d.%d)" % sys.version_info[:2])
+import argparse
+import base64
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+__version__ = "0.1.0"
+BASE = "https://api.runpod.io/v2"
+CONFIG_DIR = os.path.expanduser("~/.config/rungpu")     # one directory per provider below it
+KEY_FILE = os.path.join(CONFIG_DIR, "runpod", "key")
+VAST_KEY_FILE = os.path.join(CONFIG_DIR, "vast", "key")
+DO_KEY_FILE = os.path.join(CONFIG_DIR, "digitalocean", "key")
+QP_KEY_FILE = os.path.join(CONFIG_DIR, "quickpod", "key")
+EC2_CONF = os.path.join(CONFIG_DIR, "ec2", "config")                 # JSON: {"profile": ..., "regions": [...]}
+EC2_REGIONS_USED = os.path.join(CONFIG_DIR, "ec2", "regions-used")   # regions rungpu ever created in
+DEFAULT_PUBKEY = "~/.ssh/id_rsa.pub"
+PUBKEY_FALLBACKS = ("~/.ssh/id_ed25519.pub", "~/.ssh/id_ecdsa.pub")      # tried when the default file does not exist
+USER_AGENT = f"RunGPU/{__version__}"   # plain client name sent to every provider API; never a browser impersonation
+PROVIDERS = ["runpod", "vast", "digitalocean", "ec2", "quickpod"]
+GUARD = "rungpu-"
+WIN_CMDLINE_MAX = 8000          # cmd.exe's command-line limit is 8191
+# ssh to a throwaway machine. Host keys are NOT checked (a new machine has a new key every time and there is no
+# trusted channel to learn it from, see README "Safety model"). Nothing is forwarded to the machine (agent, X11),
+# and a dead connection is dropped after about a minute instead of hanging while the machine bills.
+SSH_OPTS = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15",
+            "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+_SAFE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]*$")
+_SAFE_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$")
+
+
+def ep_target(ep):
+    """`user@host` for an ssh command line, after checking both. They come from a provider's API response (or text
+    parsed out of one); a value starting with "-" would be read by ssh as an OPTION (e.g. -oProxyCommand=...),
+    which would run a local command. Refuse anything that is not a plain user name and host name/address."""
+    user, host, port = str(ep.get("username", "")), str(ep.get("host", "")), ep.get("port")
+    try:
+        ok_port = 0 < int(port) < 65536
+    except (TypeError, ValueError):
+        ok_port = False
+    if not (_SAFE_USER.match(user) and _SAFE_HOST.match(host) and ok_port):
+        die(f"refusing to ssh to an odd-looking endpoint from the provider API ({user!r}@{host!r}:{port!r})")
+    return f"{user}@{host}"
+
+
+def die(msg, code=1):
+    print(f"rungpu: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_key(path=None):
+    path = path or KEY_FILE
+    if os.path.islink(path):
+        die(f"{path} is a symlink; the key file must be a plain file")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        die(f"no API key at {path}")
+    if not stat.S_ISREG(st.st_mode):
+        die(f"{path} is not a regular file")
+    if st.st_mode & 0o077:
+        die(f"{path} must not be group/world accessible (chmod 600)")
+    with open(path) as f:
+        key = f.read().strip()
+    if not key or any(c.isspace() for c in key):
+        die(f"{path} should contain exactly one token")
+    return key
+
+
+# ---- An API key never leaves this process except as a header of calls to its own provider's API
+# (api.runpod.io, console.vast.ai, api.digitalocean.com, api.quickpod.org; see _http, which also refuses
+# redirects and unknown hosts). rungpu never puts a key in a pod's environment, a command, a script, a synced
+# file, run.json, a log or a message. These guards make that structural: if any key's text is found in
+# anything about to be sent to a pod, rungpu aborts and names the place, never the key. (It is a literal
+# substring check: a key that is re-encoded first would not be recognised.)
+_SECRETS = None
+
+
+def key_file(provider):
+    """Where a provider's API key lives (the one place to change when key files move)."""
+    return {"runpod": KEY_FILE, "vast": VAST_KEY_FILE, "digitalocean": DO_KEY_FILE,
+            "quickpod": QP_KEY_FILE, "ec2": EC2_CONF}[provider]          # ec2: the non-secret opt-in config, not a key
+
+
+def have_key(provider):
+    if provider == "ec2":                   # opted in, or rungpu ever launched there (so ls/reap must look)
+        return os.path.lexists(EC2_CONF) or os.path.lexists(EC2_REGIONS_USED)
+    return os.path.lexists(key_file(provider))
+
+
+def secrets():
+    """Every API key rungpu can hold (the RunPod, Vast, DigitalOcean and QuickPod key files that exist), as bytes."""
+    global _SECRETS
+    if _SECRETS is None:
+        _SECRETS = [load_key(p).encode() for p in (KEY_FILE, VAST_KEY_FILE, DO_KEY_FILE, QP_KEY_FILE)
+                    if os.path.lexists(p)]
+    return _SECRETS
+
+
+def add_secrets(*vals):
+    """Also guard these (the AWS credentials the SDK loaded, once EC2 is used)."""
+    ks = secrets()
+    for v in vals:
+        if v and v.encode() not in ks:
+            ks.append(v.encode())
+
+
+def refuse_key_leak(where, *blobs):
+    ks = secrets()
+    for b in blobs:
+        if b is None:
+            continue
+        if isinstance(b, str):
+            b = b.encode()
+        if any(k in b for k in ks):
+            die(f"refusing to send an API key to a machine: it appears in {where}")
+
+
+def file_has_key(path):
+    ks = secrets()
+    if not ks:
+        return False
+    keep, tail = max(len(k) for k in ks) - 1, b""
+    with open(path, "rb") as f:
+        while True:
+            blk = f.read(1 << 20)
+            if not blk:
+                return False
+            buf = tail + blk
+            if any(k in buf for k in ks):
+                return True
+            tail = buf[-keep:] if keep > 0 else b""
+
+
+def refuse_key_in_tree(src):
+    """Scan every file a sync would send (same selection as push_tree) for the key text."""
+    src = os.path.abspath(os.path.expanduser(src))
+    if os.path.exists(os.path.join(src, ".git")):
+        ls = subprocess.run(["git", "-C", src, "ls-files", "-z", "-co", "--exclude-standard"],
+                            capture_output=True)
+        names = [n.decode(errors="replace") for n in ls.stdout.split(b"\0") if n] if ls.returncode == 0 else []
+    else:
+        names = [os.path.relpath(os.path.join(r, f), src) for r, ds, fs in os.walk(src)
+                 for f in fs if ".git" not in os.path.relpath(r, src).split(os.sep)]
+    for n in names:
+        p = os.path.join(src, n)
+        try:
+            if os.path.isfile(p) and not os.path.islink(p) and file_has_key(p):
+                die(f"refusing to sync {src}: file {n!r} contains an API key")
+        except OSError:
+            pass
+
+
+class ApiError(Exception):
+    """Raised by api(..., soft=True) instead of exiting. status 0 = network error."""
+    def __init__(self, status, text):
+        super().__init__(f"HTTP {status}: {text}")
+        self.status, self.text = status, text
+
+
+NO_CAPACITY = 4   # exit code: wanted GPU never became available (nothing created/billed)
+# The API has no machine-readable capacity code: a 400 whose text contains one of these
+# is "could not be placed" (retry); any other 400 is a request error (fail at once).
+CAPACITY_WORDS = ("no longer any instances", "instances available", "could not be placed",
+                  "no available", "capacity", "not available", "out of stock",
+                  "no_such_ask", "no longer available")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib re-sends every request header (Authorization, X-API-Key) to wherever a redirect points, even to
+    another host. A provider API never needs to redirect rungpu, so any 3xx is treated as an error instead."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+class _V4HTTPHandler(urllib.request.HTTPHandler):
+    """Binding the client socket to 0.0.0.0 makes every IPv6 address fail, so the connection goes out over IPv4."""
+    def http_open(self, req):
+        return self.do_open(lambda host, **kw: http.client.HTTPConnection(host, source_address=("0.0.0.0", 0), **kw), req)
+
+
+class _V4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(lambda host, **kw: http.client.HTTPSConnection(host, source_address=("0.0.0.0", 0), **kw), req)
+
+
+# For calls whose source address matters: QuickPod is told to allow ssh from this machine's address, so the
+# API call that names it must come from the IPv4 address ssh will later use.
+_OPENER_V4 = urllib.request.build_opener(_NoRedirect, _V4HTTPHandler, _V4HTTPSHandler)
+# The only hosts a request carrying a key may go to (127.0.0.1 is the tests' fake servers).
+_KEY_HOSTS = ("api.runpod.io", "console.vast.ai", "api.digitalocean.com", "api.quickpod.org", "127.0.0.1")
+
+
+def _http(method, url, token, body, ok, soft, label, header=None, ipv4=False):
+    if token is not None:
+        u = urllib.parse.urlsplit(url)
+        if u.hostname not in _KEY_HOSTS or (u.scheme != "https" and u.hostname != "127.0.0.1"):
+            die(f"refusing to send an API key to {u.scheme}://{u.hostname}")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if token is None:
+        pass                                # public endpoint: no credential is sent
+    elif header:
+        req.add_header(header, token)
+    else:
+        req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", USER_AGENT)   # urllib's default is blocked by some Cloudflare-fronted APIs
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with (_OPENER_V4 if ipv4 else _OPENER).open(req, timeout=60) as r:
+            raw, status = r.read(), r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        if soft:
+            raise ApiError(0, str(getattr(e, "reason", e)))
+        die(f"{method} {label}: {getattr(e, 'reason', e)}")
+    if status not in ok:
+        text = raw.decode(errors='replace')[:800]
+        if 300 <= status < 400:
+            text = "the server answered with a redirect, which rungpu never follows (it would resend your API key)"
+        if soft:
+            raise ApiError(status, text)
+        die(f"{method} {label} -> HTTP {status}: {text}")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        die(f"{method} {label}: non-JSON response: {raw[:200]!r}")
+
+
+def api(method, path, body=None, query=None, ok=(200, 201, 202, 204), soft=False):
+    """RunPod REST v2."""
+    url = BASE + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    return _http(method, url, load_key(), body, ok, soft, path)
+
+
+VAST_ROOT = "https://console.vast.ai"
+
+
+def vapi(method, path, body=None, query=None, ok=(200, 201, 202, 204), soft=False, ver="v0"):
+    """Vast.ai REST. The key is only ever sent to console.vast.ai (or a local test server)."""
+    if not (VAST_ROOT == "https://console.vast.ai" or VAST_ROOT.startswith("http://127.0.0.1:")):
+        die(f"refusing to send the Vast key to {VAST_ROOT!r}")
+    url = f"{VAST_ROOT}/api/{ver}{path}"
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    return _http(method, url, load_key(VAST_KEY_FILE), body, ok, soft, "vast " + path)
+
+
+DO_ROOT = "https://api.digitalocean.com"
+
+
+def dapi(method, path, body=None, query=None, ok=(200, 201, 202, 204), soft=False):
+    """DigitalOcean REST v2. The token is only ever sent to api.digitalocean.com (or a local test server)."""
+    if not (DO_ROOT == "https://api.digitalocean.com" or DO_ROOT.startswith("http://127.0.0.1:")):
+        die(f"refusing to send the DigitalOcean token to {DO_ROOT!r}")
+    url = f"{DO_ROOT}/v2{path}"
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    return _http(method, url, load_key(DO_KEY_FILE), body, ok, soft, "digitalocean " + path)
+
+
+def items(resp, *names):
+    """Pull the list out of a list response without assuming its wrapper key."""
+    if isinstance(resp, list):
+        return resp
+    if isinstance(resp, dict):
+        for n in names:
+            if isinstance(resp.get(n), list):
+                return resp[n]
+        for v in resp.values():
+            if isinstance(v, list):
+                return v
+    die(f"unexpected list response shape: {str(resp)[:200]}")
+
+
+def list_runpod_pods():
+    """All RunPod rungpu-* pods (paginated). Pods without the guard prefix are dropped."""
+    out, cursor = [], None
+    while True:
+        q = {"limit": 100}
+        if cursor:
+            q["cursor"] = cursor
+        r = api("GET", "/pods", query=q)
+        out += items(r, "pods", "items", "data")
+        pg = r.get("pagination") if isinstance(r, dict) else None
+        if not pg or not pg.get("hasNextPage") or pg.get("nextCursor") in (None, cursor):
+            break
+        cursor = pg["nextCursor"]
+    return [p for p in out if str(p.get("name", "")).startswith(GUARD)
+            and p.get("status") != "TERMINATED"]
+
+
+# ---- Vast.ai instances. Their ids are "vast:<n>" so every command can tell the providers apart.
+def is_vast(pid):
+    return str(pid).startswith("vast:")
+
+
+def vast_n(pid):
+    return str(pid).split(":", 1)[1]
+
+
+def vast_iso(epoch):
+    try:
+        return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def vast_state(v):
+    s = v.get("actual_status")
+    if s == "running":
+        return "RUNNING"
+    if s in ("exited", "stopped"):
+        return "EXITED"
+    if s in ("unknown", "offline"):
+        return "ERROR"
+    return "STARTING"       # None (provisioning), "loading" (image pull), anything new
+
+
+def vast_endpoints(v):
+    """ssh endpoints of a running instance, best first: the host's public ip + mapped 22/tcp
+    port (ssh_direct), then Vast's ssh relay host/port. Both are real sshd (kind 'direct')."""
+    eps = []
+    ip = str(v.get("public_ipaddr") or "").strip()
+    try:
+        hp = int(((v.get("ports") or {}).get("22/tcp") or [{}])[0].get("HostPort") or 0)
+    except (TypeError, ValueError, IndexError, AttributeError):
+        hp = 0
+    if ip and hp:
+        eps.append({"host": ip, "port": hp, "username": "root", "command": f"ssh root@{ip} -p {hp}",
+                    "kind": "direct"})
+    h, p = str(v.get("ssh_host") or "").strip(), v.get("ssh_port")
+    if h and p:
+        eps.append({"host": h, "port": int(p), "username": "root", "command": f"ssh root@{h} -p {p}",
+                    "kind": "direct"})
+    return eps
+
+
+def vast_view(v, pid=None):
+    """A Vast instance in the shape the RunPod code paths expect (id/name/status/ssh.direct)."""
+    st = vast_state(v)
+    eps = vast_endpoints(v) if st == "RUNNING" else []
+    return {"id": pid or f"vast:{v.get('id')}", "name": v.get("label") or "", "status": st,
+            "createdAt": vast_iso(v.get("start_date")), "cost": v.get("dph_total"),
+            "ssh": {"direct": ({k: v for k, v in eps[0].items() if k != "kind"} if eps else None), "proxy": None}}
+
+
+def vast_get(pid, soft=False):
+    r = vapi("GET", f"/instances/{vast_n(pid)}/", soft=soft)
+    inst = r.get("instances") if isinstance(r, dict) else None
+    if isinstance(inst, list):
+        inst = inst[0] if inst else None
+    return inst or {}
+
+
+def list_vast_pods():
+    out, token = [], None
+    while True:
+        q = {"limit": 25}
+        if token:
+            q["after_token"] = token
+        r = vapi("GET", "/instances/", query=q, ver="v1") or {}
+        out += r.get("instances") or []
+        token = r.get("next_token")
+        if not token:
+            break
+    return [vast_view(v) for v in out if str(v.get("label") or "").startswith(GUARD)]
+
+
+# ---- QuickPod (quickpod.io) pods. Ids are "qp:<pod_uuid>". Offers come from the PUBLIC read API (no key
+# sent); creating, listing and destroying use a secure API key (header X-API-Key, scopes pods:read and
+# pods:write). Specs: see docs/api-specs.md. Ssh is direct, but the
+# pod refuses every address until it is allowed (POST pod_ports/allow). The pod listing also carries a
+# generated ssh_private_key and the like: rungpu never reads those fields.
+QP_ROOT = "https://api.quickpod.org"
+QP_DENIED_GRACE = 90           # seconds a running pod may keep refusing our key before we give up
+QP_TRIES_PER_PASS = 4          # offers tried per poll
+QP_FUNDS_WORDS = ("credit", "balance", "insufficient", "funds", "payment")
+
+
+def qapi(method, path, body=None, query=None, ok=(200, 201, 202, 204), soft=False, public=False, ipv4=False):
+    """QuickPod REST. The key is only ever sent to api.quickpod.org (or a local test server)."""
+    if not (QP_ROOT == "https://api.quickpod.org" or QP_ROOT.startswith("http://127.0.0.1:")):
+        die(f"refusing to send the QuickPod key to {QP_ROOT!r}")
+    url = QP_ROOT + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    token = None if public else load_key(QP_KEY_FILE)
+    return _http(method, url, token, body, ok, soft, "quickpod " + path, header="X-API-Key", ipv4=ipv4)
+
+
+def is_qp(pid):
+    return str(pid).startswith("qp:")
+
+
+def qp_uuid(pid):
+    return str(pid).split(":", 1)[1]
+
+
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def qp_pod_uuid(p):
+    """The pod's UUID. The pod listing carries only an integer `id`; the UUID is its `Names` and its ssh user
+    (observed live 2026-12-10), so those are accepted when they look like a UUID."""
+    for k in ("pod_uuid", "uuid", "Names", "ssh_username"):
+        v = str(p.get(k) or "")
+        if v and (k in ("pod_uuid", "uuid") or _UUID.match(v)):
+            return v
+    return ""
+
+
+def qp_name(p):
+    return str(p.get("altname") or p.get("name") or p.get("Names") or "")
+
+
+def qp_iso(t):
+    try:
+        t = float(t)
+        return datetime.fromtimestamp(t / 1000 if t > 1e11 else t, timezone.utc).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def qp_state(s):
+    s = str(s or "").lower()
+    if s == "running":
+        return "RUNNING"
+    if s.startswith(("stop", "paus", "exit", "destroy", "terminat")):
+        return "EXITED"
+    if s.startswith(("error", "fail")):
+        return "ERROR"
+    return "STARTING"
+
+
+def qp_endpoint(r):
+    """The ssh endpoint out of a pod_ports response (its `ssh` object: host, port, user, command), or None."""
+    s = (r or {}).get("ssh") or {}
+    if not isinstance(s, dict):
+        return None
+    host = str(s.get("host") or s.get("hostname") or s.get("address") or "").strip()
+    port, user = s.get("port"), str(s.get("user") or s.get("username") or "").strip()
+    cmd = str(s.get("command") or "")
+    m, u = re.search(r"-p\s*(\d+)", cmd), re.search(r"(?:^|\s)([^\s@]+)@([^\s]+)", cmd)
+    port = port or (m.group(1) if m else None)
+    if u:
+        user, host = user or u.group(1), host or u.group(2)
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not (host and port and user):
+        return None
+    return {"host": host, "port": port, "username": user, "command": f"ssh {user}@{host} -p {port}",
+            "kind": "direct"}
+
+
+def qp_status(pid, soft=False):
+    return qapi("GET", "/update/api/pod_ports", query={"pod_uuid": qp_uuid(pid)}, soft=soft, ipv4=True) or {}
+
+
+def qp_allow(pid, soft=True):
+    """Let THIS machine's public IPv4 address reach the pod's ssh port (QuickPod's default is closed)."""
+    return qapi("POST", "/update/api/pod_ports/allow", {"pod_uuid": qp_uuid(pid)}, soft=soft, ipv4=True)
+
+
+def qp_pods(soft=False):
+    r = qapi("GET", "/update/api/gpu_pods", soft=soft)
+    return [p for p in items(r or [], "pods", "data") if isinstance(p, dict)]
+
+
+def qp_view(p, ep=None, state=None):
+    st = qp_state(state or p.get("state") or p.get("State"))
+    if st == "STARTING" and str(p.get("Status") or "").startswith("Up"):
+        st = "RUNNING"
+    return {"id": f"qp:{qp_pod_uuid(p)}", "name": qp_name(p), "status": st,
+            "createdAt": qp_iso(p.get("created_at")), "cost": p.get("hourly_cost"),
+            "ssh": {"direct": ({k: v for k, v in ep.items() if k != "kind"} if ep else None), "proxy": None}}
+
+
+def list_qp_pods():
+    out = []
+    for p in qp_pods():
+        if not qp_name(p).startswith(GUARD) or p.get("destroyed"):
+            continue
+        if not qp_pod_uuid(p):
+            print(f"rungpu: WARNING: QuickPod pod {qp_name(p)} has no pod_uuid in the listing; "
+                  f"rungpu cannot manage it (destroy it in the QuickPod console)", file=sys.stderr)
+            continue
+        out.append(qp_view(p))
+    return out
+
+
+def qp_destroy(pid):
+    r = qapi("GET", "/update/api/destroypod", query={"pod_uuid": qp_uuid(pid)})
+    if isinstance(r, dict) and (r.get("error") or r.get("success") is False):
+        die(f"destroy {pid} failed: {r.get('error') or r.get('msg')}")
+
+
+def qp_offers(cloud, count, max_price, disk, min_mem, min_cuda, max_cuda, min_rel, min_inet, soft=False):
+    """Rentable QuickPod on-demand offers, cheapest first (filtered here: the public API has no query).
+    An offer's hourly_cost is for the whole offer (num_gpus GPUs). Host reliability is a percentage.
+    cloud: secure = hosts flagged secure_host, community = the others. Windows hosts are skipped."""
+    out = []
+    for o in qapi("GET", "/rentable", public=True, soft=soft) or []:
+        m = o.get("_machines") or {}
+        if (o.get("occupied") or o.get("onjob") or o.get("paused") or o.get("interruptible_only")
+                or o.get("current") is False or o.get("rent_mode") not in (None, "on_demand")):
+            continue
+        price = float(o.get("hourly_cost") or 0)
+        if int(o.get("num_gpus") or 1) != count or price <= 0 or price > max_price \
+                or (o.get("max_disk_size") or 0) < disk or (o.get("gpu_vram") or 0) / 1000.0 < min_mem:
+            continue
+        if (m.get("online") is False or m.get("banned") or m.get("port_open") is False
+                or str(m.get("os_release") or "").lower() == "windows"
+                or float(m.get("reliability") or 0) < min_rel or float(m.get("inet_down") or 0) < min_inet):
+            continue
+        secure = bool(m.get("secure_host"))
+        if (cloud == "secure" and not secure) or (cloud == "community" and secure):
+            continue
+        try:
+            cv = vkey(m.get("max_cuda"))
+        except ValueError:
+            cv = None
+        if (min_cuda and (cv is None or cv < vkey(min_cuda))) or (max_cuda and cv and cv > vkey(max_cuda)):
+            continue
+        out.append(o)
+    out.sort(key=lambda o: float(o["hourly_cost"]))
+    return out
+
+
+def qp_vendor(name):
+    return "AMD" if re.search(r"\b(amd|radeon|instinct)\b", str(name), re.I) else "NVIDIA"
+
+
+def qp_candidates(a):
+    """QuickPod offers as candidates, shaped like the RunPod ones (see vast_candidates)."""
+    offers = qp_offers(a.cloud, a.count, a.max_price, a.disk, 0, a.min_cuda, getattr(a, "max_cuda", None),
+                       getattr(a, "qp_min_reliability", 80.0), getattr(a, "min_inet_down", 50), soft=True)
+    specs = [a.gpu] if isinstance(a.gpu, str) else list(a.gpu)
+    hits_by_spec = _spec_hits(sorted({o["gpu_type"] for o in offers if o.get("gpu_type")}), specs)
+    avoid = a.avoid or ["MIG"]
+    out = []
+    for o in offers:
+        gname = o.get("gpu_type")
+        if not gname or o.get("id") is None:
+            continue
+        mem = (o.get("gpu_vram") or 0) / 1000.0
+        idx = next((i for i, hs in enumerate(hits_by_spec) if gname in hs), None)
+        if idx is None:
+            if not a.fallback_any:
+                continue
+            if (qp_vendor(gname).lower() != a.vendor.lower() or mem < a.min_mem
+                    or any(x.lower() in gname.lower() for x in avoid)):
+                continue
+        secure = bool((o.get("_machines") or {}).get("secure_host"))
+        label = a.cloud if a.cloud != "any" else ("secure" if secure else "community")
+        out.append({"id": gname, "memory": round(mem, 1), "manufacturer": qp_vendor(gname), "availability": "LOW",
+                    "price": {label: float(o["hourly_cost"]) / int(o.get("num_gpus") or 1)}, "_cloud": label,
+                    "_provider": "quickpod", "_offer": o["id"], "_spec": idx,
+                    "_geo": (o.get("_machines") or {}).get("geolocation"), "_machine": o.get("machines_id")})
+    out.sort(key=lambda g: (g["_spec"] if g["_spec"] is not None else 10 ** 6, g["price"][g["_cloud"]]))
+    return out
+
+
+_QP_TEMPLATES = {}
+
+
+def qp_ssh_template(image):
+    """UUID of a public (non-community) template that runs `image` in QuickPod's `ssh` launch mode, or None.
+    In that mode QuickPod itself provides sshd (with the keys saved on your account) and keeps the container
+    alive; a bare `image` runs in `docker` mode instead (its own entrypoint, no QuickPod ssh)."""
+    if "all" not in _QP_TEMPLATES:
+        try:
+            _QP_TEMPLATES["all"] = qapi("GET", "/public_templates", public=True, soft=True) or []
+        except ApiError:
+            _QP_TEMPLATES["all"] = []
+    for t in _QP_TEMPLATES["all"]:
+        if (t.get("launch_mode") == "ssh" and t.get("image_path") == image and t.get("template_uuid")
+                and not t.get("is_community")):
+            return t["template_uuid"]
+    return None
+
+
+def qp_create(a, g, name):
+    """Rent one QuickPod offer named `name` (altname), from --qp-template if given, else from the public ssh-mode
+    template that runs --image, else as a plain container of --image. Raises ApiError when refused.
+    Only the pod_uuid is read from the response."""
+    body = {"offers_id": g["_offer"], "disk_size": str(a.disk), "altname": name}
+    tpl = getattr(a, "qp_template", None) or qp_ssh_template(a.image)
+    if tpl:
+        body["template_uuid"] = tpl
+    else:
+        body["image"] = a.image
+        if not _QP_TEMPLATES.get("warned"):
+            _QP_TEMPLATES["warned"] = True
+            print(f"rungpu: no QuickPod ssh-mode template runs {a.image!r}: it is started as a plain container, so it must "
+                  f"start its own sshd (using QuickPod's keys) and keep running; otherwise pick an image from "
+                  f"QuickPod's public ssh templates (e.g. ubuntu:22.04) or pass --qp-template", file=sys.stderr)
+    if a.env:
+        body["env"] = dict(kv.split("=", 1) for kv in a.env)
+    refuse_key_leak("the QuickPod pod creation request (image/env/name)", json.dumps(body))
+    r = qapi("POST", "/update/api/createpod", body, soft=True)
+    if not isinstance(r, dict) or not r.get("pod_uuid"):
+        raise ApiError(400, json.dumps({k: (r or {}).get(k) for k in ("error", "msg")}
+                                       if isinstance(r, dict) else {"error": "unexpected response"}))
+    return {"id": f"qp:{r['pod_uuid']}"}
+
+
+def qp_await_ssh(a, pid):
+    """Wait for a QuickPod pod to run and accept our ssh login. Allows this machine's address first
+    (re-allowed every minute while waiting), then tries the endpoint from the pod_ports `ssh` object."""
+    deadline = time.time() + a.wait
+    n, warned, denied_since = 0, False, None
+    while time.time() < deadline:
+        if n % 6 == 0:
+            try:
+                qp_allow(pid)
+            except ApiError as e:
+                if not warned:
+                    print(f"rungpu: could not allow this address on the QuickPod pod yet: {e}", file=sys.stderr)
+                    warned = True
+        n += 1
+        try:
+            r = qp_status(pid, soft=True)
+        except ApiError as e:
+            if e.status in (0, 404, 429, 500, 502, 503, 504):     # 404: not visible yet right after create
+                time.sleep(10)
+                continue
+            raise RuntimeError(f"QuickPod pod lookup failed: {e}")
+        st, ep = qp_state(r.get("state")), qp_endpoint(r)
+        print(f"  {r.get('state') or 'starting'}", file=sys.stderr)
+        if st in ("EXITED", "ERROR"):
+            raise RuntimeError(f"QuickPod pod went to {r.get('state')}")
+        if ep and ssh_ready(ep):
+            return ep
+        # "Permission denied" while the image is still being pulled is normal; only a pod that QuickPod reports as
+        # running and that keeps refusing us has a real key problem.
+        if ep and st == "RUNNING" and "permission denied" in SSH_LAST_ERR.lower():
+            denied_since = denied_since or time.time()
+            if time.time() - denied_since > QP_DENIED_GRACE:
+                raise RuntimeError(
+                    "the QuickPod pod is running but ssh login failed (Permission denied). Check: (1) the public key you "
+                    "log in with is saved in the QuickPod console (Settings > Keys): QuickPod copies the saved keys into a "
+                    "pod when it is CREATED; (2) the private key is usable WITHOUT a prompt: a passphrase-protected key "
+                    "must be loaded in your ssh-agent first (`ssh-add ~/.ssh/<key>`; the server may even say it accepts "
+                    "the key); (3) the image comes from QuickPod's ssh templates (see --qp-template), since a bare image "
+                    "runs as a plain container with its own sshd")
+        else:
+            denied_since = None
+        time.sleep(10)
+    raise RuntimeError(f"not ready after {a.wait}s")
+
+
+# ---- DigitalOcean droplets. Ids are "do:<n>". The account may hold droplets that are not ours, so
+# every list/get/delete is limited to droplets that carry our tag AND a rungpu- name.
+DO_TAG = "rungpu"
+DO_REGION_PAUSE = 0.3          # between create attempts in successive regions (API allows 250/min)
+DO_REGION_PREF = ["atl1", "tor1", "nyc2", "nyc1", "nyc3", "ric1", "mem1", "sfo3", "ams3", "fra1", "lon1"]
+DO_IMAGES = {"amd": "gpu-amd-base", "nvidia": "gpu-h100x1-base"}     # "AMD/NVIDIA AI/ML Ready Image"
+DO_CAPACITY_WORDS = ("not available", "unavailable", "capacity", "out of stock", "sold out",
+                     "no available", "not supported in", "region")
+
+
+class DoNoCapacity(ApiError):
+    """Every region refused the create (raised by do_create)."""
+
+
+def is_do(pid):
+    return str(pid).startswith("do:")
+
+
+def do_n(pid):
+    return str(pid).split(":", 1)[1]
+
+
+def do_state(d):
+    return {"new": "STARTING", "active": "RUNNING", "off": "EXITED", "archive": "EXITED"}.get(
+        d.get("status"), "STARTING")
+
+
+def do_endpoint(d):
+    for n in ((d.get("networks") or {}).get("v4") or []):
+        if n.get("type") == "public" and n.get("ip_address"):
+            ip = n["ip_address"]
+            return {"host": ip, "port": 22, "username": "root", "command": f"ssh root@{ip}", "kind": "direct"}
+    return None
+
+
+def do_view(d, pid=None):
+    """A droplet in the shape the RunPod code paths expect (id/name/status/ssh.direct)."""
+    st = do_state(d)
+    ep = do_endpoint(d) if st == "RUNNING" else None
+    return {"id": pid or f"do:{d.get('id')}", "name": d.get("name") or "", "status": st,
+            "createdAt": d.get("created_at"),
+            "ssh": {"direct": ({k: v for k, v in ep.items() if k != "kind"} if ep else None), "proxy": None}}
+
+
+def do_ours(d):
+    return DO_TAG in (d.get("tags") or []) and str(d.get("name", "")).startswith(GUARD)
+
+
+def do_get(pid, soft=False):
+    r = dapi("GET", f"/droplets/{do_n(pid)}", soft=soft, ok=(200,)) or {}
+    return r.get("droplet") or {}
+
+
+def list_do_pods():
+    out, page = [], 1
+    while True:
+        r = dapi("GET", "/droplets", query={"tag_name": DO_TAG, "per_page": 200, "page": page}) or {}
+        got = r.get("droplets") or []
+        out += got
+        if len(got) < 200:
+            break
+        page += 1
+    return [do_view(d) for d in out if do_ours(d) and d.get("status") != "archive"]
+
+
+def do_destroy(pid):
+    d = None
+    try:
+        d = do_get(pid, soft=True)
+    except ApiError as e:
+        if e.status != 404:
+            die(f"cannot look up {pid} before deleting it: {e}")
+    if d is None or not d:
+        return                              # already gone
+    if not do_ours(d):
+        die(f"refusing to delete {pid}: it is not a '{DO_TAG}'-tagged {GUARD}* droplet")
+    dapi("DELETE", f"/droplets/{do_n(pid)}", ok=(204, 404))
+
+
+def _sq(s):
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def do_gpu_name(model):
+    """'nvidia_rtx4000_ada' -> ('RTX4000 ADA', 'NVIDIA'); 'amd_mi300x' -> ('MI300X', 'AMD')."""
+    vendor, _, rest = str(model).partition("_")
+    return rest.replace("_", " ").upper() or str(model).upper(), vendor.upper()
+
+
+def do_sizes(soft=False):
+    out, page = [], 1
+    while True:
+        r = dapi("GET", "/sizes", query={"gpu_minimum": 1, "per_page": 200, "page": page}, soft=soft) or {}
+        got = r.get("sizes") or []
+        out += got
+        if len(got) < 200:
+            return out
+        page += 1
+
+
+def do_regions(soft=False):
+    r = dapi("GET", "/regions", query={"per_page": 200}, soft=soft) or {}
+    slugs = [x["slug"] for x in (r.get("regions") or []) if x.get("available") and x.get("slug")]
+    return sorted(slugs, key=lambda x: (DO_REGION_PREF.index(x) if x in DO_REGION_PREF else 99, x))
+
+
+def do_entries(a, soft=False):
+    """GPU sizes as candidate-shaped dicts: one per size with exactly --count GPUs. Spot sizes
+    are left out (they can be reclaimed mid-run). Without a way to verify CUDA, NVIDIA sizes are
+    dropped when --min-cuda/--max-cuda is set; --cloud community never matches DigitalOcean."""
+    if getattr(a, "cloud", "secure") == "community":
+        return []
+    out = []
+    for z in do_sizes(soft):
+        gi = z.get("gpu_info") or {}
+        if not z.get("available", True) or "spot" in str(z.get("slug")) or int(gi.get("count") or 0) != a.count:
+            continue
+        name, vendor = do_gpu_name(gi.get("model"))
+        if vendor == "NVIDIA" and (getattr(a, "min_cuda", None) or getattr(a, "max_cuda", None)):
+            continue
+        vram = (gi.get("vram") or {})
+        mem = float(vram.get("amount") or 0)
+        if str(vram.get("unit", "gib")).lower().startswith("mi"):
+            mem /= 1024.0
+        price = float(z.get("price_hourly") or 0) / a.count
+        out.append({"id": name, "memory": round(mem, 1), "manufacturer": vendor, "availability": "UNKNOWN",
+                    "price": {"secure": price}, "_cloud": "secure", "_provider": "digitalocean",
+                    "_slug": z["slug"], "_regions": list(z.get("regions") or []), "_spec": None})
+    return out
+
+
+def do_candidates(a):
+    if getattr(a, "env", None):
+        print("rungpu: DigitalOcean droplets have no --env; skipping DigitalOcean (put variables in the command)",
+              file=sys.stderr)
+        return []
+    ents = do_entries(a, soft=True)
+    specs = [a.gpu] if isinstance(a.gpu, str) else list(a.gpu)
+    avoid = a.avoid or ["MIG"]
+    out, seen = [], set()
+    for si, spec in enumerate(specs):
+        q = _sq(spec)
+        hits = [e for e in ents if q in (_sq(e["id"]), _sq(e["_slug"]))] or \
+               [e for e in ents if q and (q in _sq(e["id"]) or q in _sq(e["_slug"]))]
+        if len({e["id"] for e in hits}) > 1:    # "RTX 6000" vs "RTX 6000 ADA": a name ending in spec wins
+            hits = [e for e in hits if _sq(e["id"]).endswith(q)] or hits
+        for e in sorted(hits, key=lambda e: e["price"]["secure"]):
+            if e["_slug"] not in seen:
+                seen.add(e["_slug"])
+                out.append(dict(e, _spec=si))
+    if a.fallback_any:
+        for e in sorted(ents, key=lambda e: e["price"]["secure"]):
+            if (e["_slug"] not in seen and e["manufacturer"].lower() == a.vendor.lower()
+                    and e["memory"] >= a.min_mem and e["price"]["secure"] * a.count <= a.max_price
+                    and not any(x.lower() in e["id"].lower() for x in avoid)):
+                seen.add(e["_slug"])
+                out.append(e)
+    return out
+
+
+def resolve_pubkey(path=None):
+    """The ssh PUBLIC key file to use: --pubkey, else ~/.ssh/id_rsa.pub, else another common default key.
+    Fails with a plain message if there is none (instead of a traceback)."""
+    want = os.path.expanduser(path or DEFAULT_PUBKEY)
+    if os.path.isfile(want):
+        return want
+    if want == os.path.expanduser(DEFAULT_PUBKEY):
+        for c in PUBKEY_FALLBACKS:
+            if os.path.isfile(os.path.expanduser(c)):
+                return os.path.expanduser(c)
+    die(f"no ssh public key at {want}: create one with `ssh-keygen -t ed25519`, or pass --pubkey FILE")
+
+
+def do_fingerprint(pubkey_path):
+    """MD5 fingerprint (aa:bb:..) of a PUBLIC ssh key, the form DigitalOcean accepts in ssh_keys."""
+    path = resolve_pubkey(pubkey_path)
+    try:
+        parts = open(path).read().split()
+        raw = base64.b64decode(parts[1])
+    except (OSError, IndexError, ValueError):
+        die(f"{path} is not a readable ssh public key")
+    h = hashlib.md5(raw, usedforsecurity=False).hexdigest()   # DigitalOcean's fingerprint format, not security
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def do_create(a, g, name):
+    """Create one droplet of g's size, trying regions in turn until one accepts. The account's SSH
+    key is referenced by fingerprint (it must already be registered in DigitalOcean); nothing
+    secret is sent, and no user_data. Raises DoNoCapacity when every region refuses."""
+    vendor = g["manufacturer"].lower()
+    image = getattr(a, "do_image", None) or DO_IMAGES.get(vendor)
+    if not image:
+        die(f"no default DigitalOcean image for vendor {vendor!r}; pass --do-image SLUG")
+    refuse_key_leak("the DigitalOcean droplet name", name)      # before sanitizing alters any token text
+    body = {"name": re.sub(r"[^A-Za-z0-9.-]", "-", name), "size": g["_slug"], "image": image,
+            "ssh_keys": [do_fingerprint(getattr(a, "pubkey", None) or DEFAULT_PUBKEY)],
+            "tags": [DO_TAG], "monitoring": False}
+    refuse_key_leak("the DigitalOcean droplet creation request", json.dumps(body))
+    regions = g.get("_regions") or do_regions(soft=True)
+    refused = []
+    for i, region in enumerate(regions):
+        if i:
+            time.sleep(DO_REGION_PAUSE)
+        try:
+            r = dapi("POST", "/droplets", dict(body, region=region), soft=True)
+            d = (r or {}).get("droplet") or {}
+            if not d.get("id"):
+                raise ApiError(500, "no droplet in the create response")
+            return {"id": f"do:{d['id']}", "region": region}
+        except ApiError as e:
+            if e.status == 422 and any(w in e.text.lower() for w in DO_CAPACITY_WORDS):
+                refused.append(region)
+                continue
+            raise
+    raise DoNoCapacity(422, f"all {len(refused)} regions refused {g['_slug']}")
+
+
+def do_await_ssh(a, pid):
+    deadline = time.time() + a.wait
+    while time.time() < deadline:
+        try:
+            d = do_get(pid, soft=True)
+        except ApiError as e:
+            if e.status in (0, 429, 500, 502, 503, 504):
+                time.sleep(10)
+                continue
+            raise RuntimeError(f"DigitalOcean droplet lookup failed: {e}")
+        if not d:
+            raise RuntimeError("the DigitalOcean droplet disappeared")
+        print(f"  {d.get('status')}", file=sys.stderr)
+        ep = do_endpoint(d) if do_state(d) == "RUNNING" else None
+        if ep and ssh_ready(ep):
+            return ep
+        if do_state(d) == "EXITED":
+            raise RuntimeError(f"DigitalOcean droplet went to {d.get('status')}")
+        time.sleep(10)
+    raise RuntimeError(f"not ready after {a.wait}s")
+
+
+def cmd_do_setup(a):
+    """Check the DigitalOcean token and SSH key; prints nothing secret. Reads only; it registers
+    the PUBLIC key only if the token is allowed to and the key is missing."""
+    path = resolve_pubkey(a.pubkey)
+    fp = do_fingerprint(path)
+    pub = open(path).read().strip()
+    print(f"ssh public key {path}: fingerprint {fp}")
+    try:
+        dapi("GET", "/account/keys", query={"per_page": 1}, soft=True)
+    except ApiError as e:
+        if e.status == 401:
+            print(f"DigitalOcean rejects the token in {DO_KEY_FILE} (HTTP 401: invalid, revoked or deleted). "
+                  f"Put a current token there (mode 600); nothing was created")
+            return
+    try:
+        keys = (dapi("GET", "/account/keys", query={"per_page": 200}, soft=True) or {}).get("ssh_keys") or []
+        if any(k.get("fingerprint") == fp for k in keys):
+            print("ssh key is registered with DigitalOcean")
+        else:
+            try:
+                dapi("POST", "/account/keys", {"name": "rungpu", "public_key": pub}, soft=True)
+                print("ssh public key registered with DigitalOcean")
+            except ApiError as e:
+                print(f"ssh key is NOT registered and could not be added ({e.status}); add {path} under "
+                      f"Settings > Security > SSH keys in the DigitalOcean console")
+    except ApiError as e:
+        print(f"cannot read the account's ssh keys (token lacks ssh_key:read, HTTP {e.status}): make sure a key "
+              f"with fingerprint {fp} is listed under Settings > Security > SSH keys, or creates will fail")
+    for label, path_, pick in (("account", "/account", lambda r: (r.get("account") or {})),
+                               ("balance", "/customers/my/balance", lambda r: r)):
+        try:
+            r = pick(dapi("GET", path_, soft=True) or {})
+            keep = ("status", "droplet_limit", "email_verified") if label == "account" else \
+                   ("account_balance", "month_to_date_balance", "month_to_date_usage")
+            print(f"{label}: " + ", ".join(f"{k}={r.get(k)}" for k in keep))
+        except ApiError as e:
+            print(f"{label}: unreadable (HTTP {e.status}; the token has no scope for it, which is fine)")
+    sizes = [z for z in do_sizes(soft=True) if (z.get("gpu_info") or {}).get("count") == 1 and "spot" not in z["slug"]]
+    print(f"GPU sizes (1 GPU, on-demand): {len(sizes)}, regions that can host droplets: {len(do_regions(soft=True))}")
+    for slug in sorted(set(DO_IMAGES.values())):
+        try:
+            dapi("GET", f"/images/{slug}", soft=True)
+            print(f"image {slug}: present")
+        except ApiError as e:
+            print(f"image {slug}: not found/readable (HTTP {e.status})")
+    print("no droplet was created (only your PUBLIC ssh key may have been registered with the account, see above)")
+
+
+
+# ---- Amazon EC2. Ids are "ec2:<region>:<instance-id>" (an id alone does not say which region
+# it is in). Credentials come ONLY from the AWS SDK's own chain (boto3.Session: AWS_* env vars,
+# ~/.aws/credentials and ~/.aws/config profiles, SSO, ...); rungpu never reads, prints or copies
+# them, and adds them to the leak guard so they can never reach an instance.
+#
+# EC2 is opt-in: it is used only with an explicit --provider ec2, never by --provider any, and
+# ls/down/reap look at it only once ~/.config/rungpu/ec2/config exists (written by `rungpu ec2-setup
+# --enable`). Set EC2_LAUNCH_ENABLED = False to turn every create into an AWS DryRun, which checks
+# permissions and parameters and launches nothing.
+EC2_LAUNCH_ENABLED = True     # False: creates are sent to AWS as a DryRun only (nothing is launched or billed)
+EC2_TAG = ("rungpu-owner", "rungpu")       # every instance and volume we create carries this tag
+EC2_KEY_NAME = "rungpu"         # EC2 key pair (your PUBLIC ssh key, imported by ec2-setup)
+EC2_SG_NAME = "rungpu-ssh"      # security group: inbound tcp/22 only
+EC2_LIVE_STATES = ["pending", "running", "stopping", "stopped", "shutting-down"]
+# Default AMIs per (os, vendor): either an AWS public SSM parameter ("/aws/...") or a list of image
+# NAME globs searched among Amazon-owned images, newest first (first glob with a match wins).
+# Windows/NVIDIA wants a preinstalled driver; Gaming/GRID drivers run the card in WDDM mode (Windows'
+# TDR watchdog applies), the Tesla driver usually comes up in TCC. No driver is ever installed by rungpu.
+EC2_AMI_DEFAULTS = {
+    ("linux", "nvidia"): "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id",
+    ("windows", "nvidia"): ["Windows_Server-2025*NVIDIA*Gaming*", "Windows_Server-2022*NVIDIA*Gaming*",
+                            "Windows_Server-2025*NVIDIA*GRID*", "Windows_Server-2022*NVIDIA*GRID*",
+                            "Windows_Server-2025*NVIDIA*Tesla*", "Windows_Server-2022*NVIDIA*Tesla*"],
+}
+EC2_USER = {"linux": "ubuntu", "windows": "Administrator"}
+# Single-GPU instance types: type -> (GPU, VRAM GB, vendor). Prices come from the AWS Price List
+# API per region and OS; EC2_FALLBACK_LINUX_USD (us-east-1 Linux on-demand, third-party figures
+# checked 2026-11-09) is used only for Linux when that API cannot be read. A Windows type whose
+# price cannot be read is skipped: Windows costs more (licence) and must never pass as cheap.
+EC2_TYPES = {
+    "g4dn.xlarge": ("T4", 16, "NVIDIA"),
+    "g4ad.xlarge": ("Radeon Pro V520", 8, "AMD"),
+    "g5.xlarge": ("A10G", 24, "NVIDIA"),
+    "g6.xlarge": ("L4", 24, "NVIDIA"),
+    "g6e.xlarge": ("L40S", 48, "NVIDIA"),
+    "p3.2xlarge": ("V100", 16, "NVIDIA"),
+}
+EC2_FALLBACK_LINUX_USD = {"g4dn.xlarge": 0.526, "g5.xlarge": 1.006, "g6.xlarge": 0.8048}
+EC2_CAPACITY_CODES = ("InsufficientInstanceCapacity", "Unsupported", "InsufficientHostCapacity",
+                      "InsufficientCapacity")
+EC2_QUOTA_CODES = ("VcpuLimitExceeded", "InstanceLimitExceeded", "MaxSpotInstanceCountExceeded")
+EC2_QUOTAS = {"L-DB2E81BA": "Running On-Demand G and VT instances (vCPUs)",
+              "L-417A185B": "Running On-Demand P instances (vCPUs)"}
+
+
+_EC2_SESSION = None
+_EC2_CLIENTS = {}
+_EC2_PRICES = {}
+_EC2_LAUNCHED = set()                  # ids this process launched (terminated even if describe lags)
+
+
+def ec2_conf():
+    """The opt-in config (non-secret: a profile name and default regions), or {}."""
+    if not os.path.exists(EC2_CONF):
+        return {}
+    try:
+        with open(EC2_CONF) as f:
+            c = json.load(f)
+    except (OSError, ValueError) as e:
+        die(f"{EC2_CONF} is not valid JSON: {e}")
+    return c if isinstance(c, dict) else {}
+
+
+EC2_PROFILE_ARG = None          # --ec2-profile from the command line (set in main)
+
+
+def ec2_profile_pref(arg=None):
+    """Which AWS profile to use, most specific first: the command line (--ec2-profile / ec2-setup --profile), the
+    RUNGPU_EC2_PROFILE environment variable, the profile saved by `ec2-setup --enable`, else None, which leaves
+    the choice to the AWS SDK's own chain (AWS_PROFILE, then the default profile)."""
+    return arg or EC2_PROFILE_ARG or os.environ.get("RUNGPU_EC2_PROFILE") or ec2_conf().get("profile") or None
+
+
+def ec2_session(profile=None):
+    """One boto3 Session for this process. The SDK finds the credentials; rungpu only checks that it
+    found some, and registers them with the leak guard (never prints or stores them)."""
+    global _EC2_SESSION
+    if _EC2_SESSION is not None:
+        return _EC2_SESSION
+    try:
+        import boto3
+        import botocore.exceptions
+    except ImportError:
+        die("EC2 needs the AWS SDK for Python (boto3): pip install boto3, or your distribution's python-boto3 package")
+    profile = ec2_profile_pref(profile)
+    try:
+        s = boto3.Session(profile_name=profile)
+        creds = s.get_credentials()
+    except botocore.exceptions.ProfileNotFound:
+        die(f"AWS profile {profile!r} not found in ~/.aws/config or ~/.aws/credentials")
+    except botocore.exceptions.BotoCoreError as e:
+        die(f"the AWS SDK could not load credentials: {e}")
+    if creds is None:
+        die("the AWS SDK found no credentials (AWS_* environment variables, ~/.aws/credentials, "
+            "~/.aws/config profile/SSO); configure them with `aws configure` or `aws sso login`")
+    fz = creds.get_frozen_credentials()
+    add_secrets(fz.access_key, fz.secret_key, fz.token)
+    _EC2_SESSION = s
+    return s
+
+
+def ec2_client(region, service="ec2"):
+    """boto3 client for (service, region); tests replace this function with a fake."""
+    k = (service, region)
+    if k not in _EC2_CLIENTS:
+        from botocore.config import Config
+        _EC2_CLIENTS[k] = ec2_session().client(
+            service, region_name=region,
+            config=Config(retries={"max_attempts": 5, "mode": "standard"}, connect_timeout=15, read_timeout=60))
+    return _EC2_CLIENTS[k]
+
+
+def ec2_call(region, method, service="ec2", **kw):
+    """Call one AWS API method; AWS/SDK errors become ApiError(status, "Code: message")."""
+    try:
+        return getattr(ec2_client(region, service), method)(**kw)
+    except Exception as e:                       # botocore ClientError / EndpointConnectionError / ...
+        resp = getattr(e, "response", None)
+        if isinstance(resp, dict) and "Error" in resp:
+            err = resp.get("Error") or {}
+            status = (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode") or 400
+            raise ApiError(status, f"{err.get('Code')}: {err.get('Message')}")
+        if type(e).__module__.startswith(("botocore", "urllib3")):
+            raise ApiError(0, f"{type(e).__name__}: {e}")
+        raise
+
+
+def ec2_code(e):
+    return e.text.split(":", 1)[0] if isinstance(e, ApiError) else ""
+
+
+def is_ec2(pid):
+    return str(pid).startswith("ec2:")
+
+
+def ec2_split(pid):
+    """'ec2:us-east-1:i-0abc' -> ('us-east-1', 'i-0abc')."""
+    parts = str(pid).split(":")
+    if len(parts) != 3 or not parts[2].startswith("i-"):
+        die(f"bad EC2 id {pid!r} (expected ec2:<region>:i-...)")
+    return parts[1], parts[2]
+
+
+def ec2_regions(a=None):
+    """Regions to create in: --region (repeatable, in order), else the config's, else the SDK's
+    default region (AWS_REGION / profile)."""
+    r = list(getattr(a, "region", None) or []) or list(ec2_conf().get("regions") or [])
+    if not r:
+        d = ec2_session().region_name
+        r = [d] if d else []
+    if not r:
+        die("no AWS region: pass --region REGION (repeatable), or set one in the profile / AWS_REGION")
+    return r
+
+
+def ec2_list_regions():
+    """Every region that can hold our instances: configured + every region we ever created in."""
+    rs = list(ec2_conf().get("regions") or [])
+    try:
+        with open(EC2_REGIONS_USED) as f:
+            rs += [x.strip() for x in f if x.strip()]
+    except OSError:
+        pass
+    if not rs and ec2_session().region_name:
+        rs.append(ec2_session().region_name)
+    return list(dict.fromkeys(rs))
+
+
+def ec2_note_region(region):
+    """Record a region BEFORE creating there, so ls/reap always sweep it later (independent of the
+    config, which ec2-setup --enable may rewrite)."""
+    try:
+        with open(EC2_REGIONS_USED) as f:
+            if region in {x.strip() for x in f}:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(EC2_REGIONS_USED), mode=0o700, exist_ok=True)
+    with open(EC2_REGIONS_USED, "a") as f:
+        f.write(region + "\n")
+
+
+def ec2_tags(inst):
+    return {t.get("Key"): t.get("Value") for t in (inst.get("Tags") or [])}
+
+
+def ec2_ours(inst):
+    t = ec2_tags(inst)
+    return t.get(EC2_TAG[0]) == EC2_TAG[1] and str(t.get("Name", "")).startswith(GUARD)
+
+
+def ec2_os(inst):
+    return "windows" if str(inst.get("Platform") or "").lower() == "windows" else "linux"
+
+
+def ec2_state(inst):
+    s = (inst.get("State") or {}).get("Name")
+    return {"pending": "STARTING", "running": "RUNNING", "stopping": "EXITED", "stopped": "EXITED",
+            "shutting-down": "TERMINATED", "terminated": "TERMINATED"}.get(s, "STARTING")
+
+
+def ec2_endpoint(inst):
+    ip = inst.get("PublicIpAddress")
+    if not ip or ec2_state(inst) != "RUNNING":
+        return None
+    os_ = ec2_os(inst)
+    user = ec2_tags(inst).get("rungpu-user") or EC2_USER[os_]
+    return {"host": ip, "port": 22, "username": user, "command": f"ssh {user}@{ip}",
+            "kind": "direct", "os": os_}
+
+
+def ec2_view(inst, region):
+    ep = ec2_endpoint(inst)
+    lt = inst.get("LaunchTime")
+    return {"id": f"ec2:{region}:{inst.get('InstanceId')}", "name": ec2_tags(inst).get("Name") or "",
+            "status": ec2_state(inst), "os": ec2_os(inst),
+            "createdAt": lt.isoformat() if hasattr(lt, "isoformat") else lt,
+            "ssh": {"direct": ({k: v for k, v in ep.items() if k != "kind"} if ep else None), "proxy": None}}
+
+
+def ec2_describe(region, filters=None, ids=None):
+    kw = {"Filters": filters or []}
+    if ids:
+        kw["InstanceIds"] = ids
+    out, token = [], None
+    while True:
+        r = ec2_call(region, "describe_instances", **(dict(kw, NextToken=token) if token else kw))
+        for res in r.get("Reservations") or []:
+            out += res.get("Instances") or []
+        token = r.get("NextToken")
+        if not token:
+            return out
+
+
+def ec2_get(pid):
+    region, iid = ec2_split(pid)
+    try:
+        got = ec2_describe(region, ids=[iid])
+    except ApiError as e:
+        if ec2_code(e) in ("InvalidInstanceID.NotFound", "InvalidInstanceID.Malformed"):
+            return None
+        raise
+    return got[0] if got else None
+
+
+def list_ec2_pods():
+    out = []
+    for region in ec2_list_regions():
+        insts = ec2_describe(region, filters=[
+            {"Name": f"tag:{EC2_TAG[0]}", "Values": [EC2_TAG[1]]},
+            {"Name": "instance-state-name", "Values": EC2_LIVE_STATES}])
+        out += [ec2_view(i, region) for i in insts if ec2_ours(i)]
+    return out
+
+
+def ec2_destroy(pid):
+    """Terminate one of OUR instances (tag + rungpu- name checked first); gone already = fine."""
+    region, iid = ec2_split(pid)
+    if pid in _EC2_LAUNCHED:
+        # launched by this very process (tagged at launch): terminate directly. Right after a launch
+        # describe/terminate may still answer NotFound (eventual consistency), so retry, never give up silently.
+        for attempt in range(12):
+            try:
+                ec2_call(region, "terminate_instances", InstanceIds=[iid])
+                return
+            except ApiError as e:
+                if ec2_code(e) != "InvalidInstanceID.NotFound" and e.status not in (0, 429, 500, 502, 503, 504):
+                    die(f"terminate {pid} failed: {e}")
+            time.sleep(5)
+        die(f"terminate {pid} failed: AWS still does not know the instance after 60 s -- run: rungpu down {pid}")
+    inst = ec2_get(pid)
+    if inst is None or (inst.get("State") or {}).get("Name") == "terminated":
+        return
+    if not ec2_ours(inst):
+        die(f"refusing to terminate {pid}: it is not a {EC2_TAG[0]}={EC2_TAG[1]}-tagged {GUARD}* instance")
+    try:
+        ec2_call(region, "terminate_instances", InstanceIds=[iid])
+    except ApiError as e:
+        die(f"terminate {pid} failed: {e}")
+
+
+def ec2_price(itype, region, os_):
+    """On-demand $/hr from the AWS Price List API (endpoint in us-east-1), or None if unknown."""
+    k = (itype, region, os_)
+    if k in _EC2_PRICES:
+        return _EC2_PRICES[k]
+    price = None
+    filt = [{"Type": "TERM_MATCH", "Field": f, "Value": v} for f, v in (
+        ("instanceType", itype), ("regionCode", region),
+        ("operatingSystem", "Windows" if os_ == "windows" else "Linux"), ("tenancy", "Shared"),
+        ("preInstalledSw", "NA"), ("capacitystatus", "Used"), ("licenseModel", "No License required"))]
+    try:
+        r = ec2_call("us-east-1", "get_products", service="pricing", ServiceCode="AmazonEC2",
+                     Filters=filt, MaxResults=10)
+        for raw in r.get("PriceList") or []:
+            item = json.loads(raw) if isinstance(raw, str) else raw
+            for term in ((item.get("terms") or {}).get("OnDemand") or {}).values():
+                for dim in (term.get("priceDimensions") or {}).values():
+                    usd = float((dim.get("pricePerUnit") or {}).get("USD") or 0)
+                    if usd > 0:
+                        price = usd if price is None else min(price, usd)
+    except (ApiError, ValueError):
+        price = None
+    if price is None and os_ == "linux" and region == "us-east-1":
+        price = EC2_FALLBACK_LINUX_USD.get(itype)
+    _EC2_PRICES[k] = price
+    return price
+
+
+def ec2_offered(region):
+    """Which EC2_TYPES this region offers at all (capacity is only known at create time)."""
+    r = ec2_call(region, "describe_instance_type_offerings", LocationType="region",
+                 Filters=[{"Name": "instance-type", "Values": sorted(EC2_TYPES)}])
+    return {o.get("InstanceType") for o in r.get("InstanceTypeOfferings") or []}
+
+
+def ec2_entries(a, regions):
+    """One candidate per (instance type, region) for --count 1 (EC2 types here are 1-GPU), priced
+    for --ec2-os. CUDA range filters cannot be checked before launch, so they drop EC2."""
+    os_ = getattr(a, "ec2_os", "linux")
+    if a.count != 1 or getattr(a, "cloud", "secure") == "community" or \
+            getattr(a, "min_cuda", None) or getattr(a, "max_cuda", None):
+        return []
+    out = []
+    for region in regions:
+        try:
+            offered = ec2_offered(region)
+        except ApiError as e:
+            print(f"rungpu: EC2 {region}: cannot list instance types ({e}); skipping it", file=sys.stderr)
+            continue
+        for itype in sorted(offered):
+            gpu, mem, vendor = EC2_TYPES[itype]
+            price = ec2_price(itype, region, os_)
+            if price is None:
+                continue
+            out.append({"id": gpu, "memory": mem, "manufacturer": vendor, "availability": "UNKNOWN",
+                        "price": {"secure": price}, "_cloud": "secure", "_provider": "ec2",
+                        "_type": itype, "_region": region, "_os": os_, "_spec": None})
+    return out
+
+
+def ec2_candidates(a):
+    if getattr(a, "env", None):
+        print("rungpu: EC2 instances have no --env; skipping EC2 (put variables in the command)", file=sys.stderr)
+        return []
+    regions = ec2_regions(a)
+    ents = ec2_entries(a, regions)
+    rank = {r: i for i, r in enumerate(regions)}
+    specs = [a.gpu] if isinstance(a.gpu, str) else list(a.gpu)
+    avoid = a.avoid or ["MIG"]
+    out, seen = [], set()
+
+    def order(e):                     # cheapest first; on a price tie, --region order
+        return (e["price"]["secure"], rank.get(e["_region"], 99))
+    for si, spec in enumerate(specs):
+        q = _sq(spec)
+        hits = [e for e in ents if q in (_sq(e["id"]), _sq(e["_type"]))] or \
+               [e for e in ents if q and q in _sq(e["id"])]
+        for e in sorted(hits, key=order):
+            k = (e["_type"], e["_region"])
+            if k not in seen:
+                seen.add(k)
+                out.append(dict(e, _spec=si))
+    if a.fallback_any:
+        for e in sorted(ents, key=order):
+            k = (e["_type"], e["_region"])
+            if (k not in seen and e["manufacturer"].lower() == a.vendor.lower() and e["memory"] >= a.min_mem
+                    and e["price"]["secure"] <= a.max_price
+                    and not any(x.lower() in e["id"].lower() for x in avoid)):
+                seen.add(k)
+                out.append(e)
+    return out
+
+
+def ec2_pubkeys(a):
+    """The PUBLIC ssh key lines to authorize on Windows instances (--pubkey; one key per line)."""
+    path = resolve_pubkey(getattr(a, "pubkey", None))
+    try:
+        lines = [x.strip() for x in open(path) if x.strip() and not x.startswith("#")]
+    except OSError:
+        die(f"cannot read the ssh public key {path}")
+    for x in lines:
+        if not x.split()[0].startswith(("ssh-", "ecdsa-", "sk-")) or "PRIVATE KEY" in x:
+            die(f"{path} does not look like an ssh PUBLIC key")
+    return lines
+
+
+def ec2_user_data(os_, pubkeys=()):
+    """Windows only (Linux gets the key pair via cloud-init): EC2Launch v2 user data that
+    1. runs the enableOpenSsh task (Windows Server 2019+: installs/enables OpenSSH and adds the key
+       pair's public key), then
+    2. makes sure of it: installs the OpenSSH.Server capability if missing, writes the PUBLIC keys to
+       C:\\ProgramData\\ssh\\administrators_authorized_keys with Administrators+SYSTEM-only ACLs
+       (sshd ignores that file otherwise), opens tcp/22 for every firewall profile, starts sshd.
+    The default ssh shell stays cmd.exe; rungpu's remote commands work under cmd.exe and PowerShell.
+    Nothing secret is ever in user data."""
+    if os_ != "windows":
+        return None
+    keys = "\n".join(k.replace("'", "") for k in pubkeys)
+    body = (
+        "$c = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1\n"
+        "if ($c -and $c.State -ne 'Installed') { Add-WindowsCapability -Online -Name $c.Name | Out-Null }\n"
+        "Set-Service -Name sshd -StartupType Automatic\n"
+        "$k = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'\n"
+        "New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null\n"
+        "$have = @(); if (Test-Path $k) { $have = @(Get-Content $k) }\n"
+        f"$add = @'\n{keys}\n'@ -split \"`n\" | ForEach-Object {{ $_.Trim() }} | Where-Object {{ $_ -and ($have -notcontains $_) }}\n"
+        "Set-Content -Path $k -Value (@($have) + @($add)) -Encoding ascii\n"
+        "& icacls.exe $k /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null\n"
+        "if (-not (Get-NetFirewallRule -Name rungpu-sshd -ErrorAction SilentlyContinue)) {\n"
+        "  New-NetFirewallRule -Name rungpu-sshd -DisplayName 'rungpu sshd' -Direction Inbound -Protocol TCP "
+        "-LocalPort 22 -Action Allow -Profile Any | Out-Null }\n"
+        "Restart-Service sshd -ErrorAction SilentlyContinue; Start-Service sshd\n")
+    return ("version: 1.1\n"
+            "tasks:\n"
+            "- task: enableOpenSsh\n"
+            "- task: executeScript\n"
+            "  inputs:\n"
+            "  - frequency: once\n"
+            "    type: powershell\n"
+            "    runAs: localSystem\n"
+            "    content: |-\n"
+            + "".join("      " + ln + "\n" for ln in body.splitlines()))
+
+
+def ec2_find_image(region, globs, os_):
+    """Newest available Amazon-owned image whose name matches the first glob that matches any."""
+    for gl in globs:
+        f = [{"Name": "name", "Values": [gl]}, {"Name": "state", "Values": ["available"]},
+             {"Name": "architecture", "Values": ["x86_64"]}]
+        if os_ == "windows":
+            f.append({"Name": "platform", "Values": ["windows"]})
+        imgs = ec2_call(region, "describe_images", Owners=["amazon"], Filters=f).get("Images") or []
+        if imgs:
+            return max(imgs, key=lambda i: i.get("CreationDate") or "")
+    return None
+
+
+def ec2_ami(a, region, os_, vendor):
+    """-> (ami id, root device name, ami name). --ec2-ami: an ami-... id, or name:GLOB (newest
+    Amazon-owned match). Otherwise EC2_AMI_DEFAULTS. Raises ApiError when nothing is found."""
+    spec = getattr(a, "ec2_ami", None) or EC2_AMI_DEFAULTS.get((os_, vendor.lower()))
+    if not spec:
+        die(f"no default EC2 AMI for {os_}/{vendor}; pass --ec2-ami ami-... or --ec2-ami 'name:GLOB'")
+    if isinstance(spec, str) and spec.startswith("name:"):
+        spec = [spec[5:]]
+    if isinstance(spec, list):
+        img = ec2_find_image(region, spec, os_)
+        if not img:
+            raise ApiError(404, f"InvalidAMIID.NotFound: no Amazon image named {' / '.join(spec)} in {region}")
+    else:
+        ami = spec
+        if spec.startswith("/"):
+            ami = (ec2_call(region, "get_parameter", service="ssm", Name=spec).get("Parameter") or {}).get("Value")
+            if not ami:
+                raise ApiError(404, f"ParameterNotFound: {spec}")
+        imgs = ec2_call(region, "describe_images", ImageIds=[ami]).get("Images") or []
+        if not imgs:
+            raise ApiError(404, f"InvalidAMIID.NotFound: {ami} in {region}")
+        img = imgs[0]
+    plat = "windows" if str(img.get("Platform") or "").lower() == "windows" else "linux"
+    if plat != os_:
+        die(f"AMI {img.get('ImageId')} ({img.get('Name')}) is {plat}, but --ec2-os is {os_}")
+    return img["ImageId"], img.get("RootDeviceName") or "/dev/sda1", img.get("Name") or ""
+
+
+def ec2_prereqs(region):
+    """-> security group id in the default VPC. Dies if ec2-setup has not created the key pair
+    and the security group in this region."""
+    try:
+        ec2_call(region, "describe_key_pairs", KeyNames=[EC2_KEY_NAME])
+    except ApiError as e:
+        if ec2_code(e) == "InvalidKeyPair.NotFound":
+            die(f"EC2 key pair {EC2_KEY_NAME!r} missing in {region}: run `rungpu ec2-setup --region {region} --create`")
+        raise
+    sgs = ec2_call(region, "describe_security_groups",
+                   Filters=[{"Name": "group-name", "Values": [EC2_SG_NAME]}]).get("SecurityGroups") or []
+    if not sgs:
+        die(f"EC2 security group {EC2_SG_NAME!r} missing in {region}: run `rungpu ec2-setup --region {region} --create`")
+    return sgs[0]["GroupId"]
+
+
+def ec2_create(a, g, name):
+    """Launch one instance of g's type in g's region. Tagged (instance + volume) at launch, root
+    volume deleted on termination, shutdown from inside = terminate, IMDSv2 only, NO instance
+    profile (no AWS credentials on the instance). With EC2_LAUNCH_ENABLED False this is a DryRun:
+    AWS validates the request and permissions and launches nothing; rungpu then stops."""
+    region, os_ = g["_region"], g["_os"]
+    refuse_key_leak("the EC2 instance name", name)
+    sg = ec2_prereqs(region)
+    ami, root, ami_name = ec2_ami(a, region, os_, g["manufacturer"])
+    tags = [{"Key": "Name", "Value": name}, {"Key": EC2_TAG[0], "Value": EC2_TAG[1]},
+            {"Key": "rungpu-user", "Value": EC2_USER[os_]}]
+    req = {"ImageId": ami, "InstanceType": g["_type"], "MinCount": 1, "MaxCount": 1,
+           "KeyName": EC2_KEY_NAME, "SecurityGroupIds": [sg],
+           "BlockDeviceMappings": [{"DeviceName": root, "Ebs": {
+               "VolumeSize": max(a.disk, 30 if os_ == "windows" else 8), "VolumeType": "gp3",
+               "DeleteOnTermination": True}}],
+           "InstanceInitiatedShutdownBehavior": "terminate",
+           "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled"},
+           "TagSpecifications": [{"ResourceType": "instance", "Tags": tags},
+                                 {"ResourceType": "volume", "Tags": tags}],
+           "ClientToken": uuid.uuid4().hex}
+    ud = ec2_user_data(os_, ec2_pubkeys(a))
+    if ud:
+        req["UserData"] = ud
+    refuse_key_leak("the EC2 launch request (name/tags/user data)", json.dumps(req))
+    if not EC2_LAUNCH_ENABLED:
+        try:
+            ec2_call(region, "run_instances", DryRun=True, **req)
+        except ApiError as e:
+            if ec2_code(e) == "DryRunOperation":
+                die(f"EC2 dry run OK: AWS would launch {g['_type']} ({g['id']}, {os_}, AMI {ami} {ami_name}) in {region} "
+                    f"at ~${g['price']['secure']:.3f}/hr. EC2_LAUNCH_ENABLED is False in the source; "
+                    f"nothing was created")
+            raise
+        die("EC2 dry run returned without DryRunOperation; nothing was created")
+    ec2_note_region(region)
+    r = ec2_call(region, "run_instances", **req)
+    inst = (r.get("Instances") or [{}])[0]
+    if not inst.get("InstanceId"):
+        raise ApiError(500, "NoInstance: no instance in the run_instances response")
+    _EC2_LAUNCHED.add(f"ec2:{region}:{inst['InstanceId']}")
+    print(f"rungpu: EC2 AMI {ami} {ami_name}", file=sys.stderr)
+    return {"id": f"ec2:{region}:{inst['InstanceId']}", "region": region}
+
+
+def ec2_await_ssh(a, pid):
+    deadline = time.time() + a.wait
+    while time.time() < deadline:
+        try:
+            inst = ec2_get(pid)
+        except ApiError as e:
+            if e.status in (0, 429, 500, 502, 503, 504) or ec2_code(e) == "RequestLimitExceeded":
+                time.sleep(10)
+                continue
+            raise RuntimeError(f"EC2 instance lookup failed: {e}")
+        if inst is None:
+            time.sleep(5)                   # describe is eventually consistent right after launch
+            continue
+        print(f"  {(inst.get('State') or {}).get('Name')}", file=sys.stderr)
+        st = ec2_state(inst)
+        ep = ec2_endpoint(inst)
+        if ep and ssh_ready(ep):
+            return ep
+        if st in ("EXITED", "TERMINATED"):
+            reason = (inst.get("StateReason") or {}).get("Message") or ""
+            raise RuntimeError(f"EC2 instance went to {(inst.get('State') or {}).get('Name')} {reason}".strip())
+        time.sleep(10)
+    raise RuntimeError(f"not ready after {a.wait}s (Windows instances often need 5-10 minutes: raise --wait)")
+
+
+def cmd_ec2_setup(a):
+    """Check that the AWS SDK finds credentials and what they can do; prints nothing secret.
+    Reads only, unless --create (imports your PUBLIC ssh key as a key pair, creates the ssh-only
+    security group in the default VPC) or --enable (writes the non-secret opt-in config)."""
+    s = ec2_session(a.profile)
+    regions = list(a.region or []) or ec2_regions(None)
+    creds = s.get_credentials()
+    print(f"credentials found by the AWS SDK (source: {getattr(creds, 'method', '?')}; profile: "
+          f"{ec2_profile_pref(a.profile) or s.profile_name or 'default'})")
+    try:
+        ident = ec2_call(regions[0], "get_caller_identity", service="sts")
+        print(f"AWS account {ident.get('Account')}, identity {ident.get('Arn')}")
+    except ApiError as e:
+        print(f"AWS rejects these credentials: {e}  (nothing was created)")
+        return
+    pub_path = resolve_pubkey(a.pubkey) if a.create else os.path.expanduser(a.pubkey)
+    for region in regions:
+        print(f"--- {region}")
+        for code, label in EC2_QUOTAS.items():
+            try:
+                v = ec2_call(region, "get_service_quota", service="service-quotas",
+                             ServiceCode="ec2", QuotaCode=code)["Quota"]["Value"]
+                print(f"quota {label}: {v:g}" + ("   <- 0: request an increase before any launch" if not v else ""))
+            except ApiError as e:
+                print(f"quota {label}: unreadable ({ec2_code(e) or e.status})")
+        try:
+            vpcs = ec2_call(region, "describe_vpcs", Filters=[{"Name": "is-default", "Values": ["true"]}]).get("Vpcs") or []
+        except ApiError as e:
+            print(f"cannot read VPCs ({e}); skipping this region")
+            continue
+        vpc = vpcs[0]["VpcId"] if vpcs else None
+        print(f"default VPC: {vpc or 'NONE (instances need one: create a default VPC in the console)'}")
+        try:
+            ec2_call(region, "describe_key_pairs", KeyNames=[EC2_KEY_NAME])
+            print(f"key pair {EC2_KEY_NAME}: present")
+        except ApiError as e:
+            if ec2_code(e) != "InvalidKeyPair.NotFound":
+                print(f"key pair {EC2_KEY_NAME}: unreadable ({e})")
+            elif a.create:
+                with open(pub_path, "rb") as f:
+                    ec2_call(region, "import_key_pair", KeyName=EC2_KEY_NAME, PublicKeyMaterial=f.read().strip(),
+                             TagSpecifications=[{"ResourceType": "key-pair",
+                                                 "Tags": [{"Key": EC2_TAG[0], "Value": EC2_TAG[1]}]}])
+                print(f"key pair {EC2_KEY_NAME}: imported from {a.pubkey} (public key)")
+            else:
+                print(f"key pair {EC2_KEY_NAME}: missing (--create imports {a.pubkey})")
+        sgs = ec2_call(region, "describe_security_groups",
+                       Filters=[{"Name": "group-name", "Values": [EC2_SG_NAME]}]).get("SecurityGroups") or []
+        if sgs:
+            print(f"security group {EC2_SG_NAME}: present ({sgs[0]['GroupId']})")
+        elif a.create and vpc:
+            sg = ec2_call(region, "create_security_group", GroupName=EC2_SG_NAME, VpcId=vpc,
+                          Description="rungpu: inbound ssh only, for rungpu-* GPU test instances",
+                          TagSpecifications=[{"ResourceType": "security-group",
+                                              "Tags": [{"Key": EC2_TAG[0], "Value": EC2_TAG[1]}]}])["GroupId"]
+            ec2_call(region, "authorize_security_group_ingress", GroupId=sg, IpPermissions=[
+                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": a.ssh_cidr}]}])
+            print(f"security group {EC2_SG_NAME}: created ({sg}), tcp/22 from {a.ssh_cidr}")
+        else:
+            print(f"security group {EC2_SG_NAME}: missing (--create makes it: tcp/22 from {a.ssh_cidr})")
+        for (os_, vendor) in sorted(EC2_AMI_DEFAULTS):
+            try:
+                ami, _, nm = ec2_ami(argparse.Namespace(ec2_ami=None), region, os_, vendor)
+                print(f"default AMI {os_}/{vendor}: {ami} {nm}")
+            except ApiError as e:
+                print(f"default AMI {os_}/{vendor}: none found ({e.text[:160]})")
+        try:
+            offered = ec2_offered(region)
+            for os_ in ("linux", "windows"):
+                row = [f"{t} {EC2_TYPES[t][0]} " + (f"${p:.3f}" if (p := ec2_price(t, region, os_)) else "price?")
+                       for t in sorted(offered)]
+                print(f"GPU types ({os_}): " + ("; ".join(row) or "none"))
+        except ApiError as e:
+            print(f"cannot list instance types: {e}")
+    if a.enable:
+        os.makedirs(os.path.dirname(EC2_CONF), mode=0o700, exist_ok=True)
+        conf = {"profile": a.profile or EC2_PROFILE_ARG or ec2_conf().get("profile"), "regions": regions}
+        with open(EC2_CONF, "w") as f:
+            json.dump(conf, f, indent=1)
+        print(f"wrote {EC2_CONF} (profile name and regions only): ls/down/reap now include EC2")
+    print("no instance was launched")
+
+
+# ---- Windows remote side (EC2 Windows instances: OpenSSH's default shell there is cmd.exe).
+# Every remote step is one `powershell -EncodedCommand` (UTF-16LE base64: no quoting issues);
+# Windows Server 2019+ ships tar.exe (bsdtar) for the tree copies. Paths may use / or \.
+
+def is_win(ep):
+    return (ep or {}).get("os") == "windows"
+
+
+def ps_quote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def win_ps(script):
+    """A cmd.exe command line that runs `script` in PowerShell. The key guard sees the plain
+    script text (the encoded form would hide a key from it)."""
+    refuse_key_leak("a remote PowerShell script", script)
+    enc = base64.b64encode(("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'\n"
+                            + script).encode("utf-16-le")).decode()
+    cmd = f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {enc}"
+    if len(cmd) > WIN_CMDLINE_MAX:
+        die(f"remote PowerShell command too long for cmd.exe ({len(cmd)} > {WIN_CMDLINE_MAX} chars); "
+            f"on Windows keep the command short (put long ones in a synced .cmd/.ps1 file)")
+    return cmd
+
+
+
+
+def win_q(p):
+    """A Windows path in double quotes for tar's command line. A trailing backslash would escape the
+    closing quote ("C:\\" -> C:" ...), so a drive root becomes C:\\."""
+    p = win_path(p)
+    return f'"{p}."' if p.endswith("\\") else f'"{p}"'
+
+
+def win_path(p):
+    p = str(p).replace("/", "\\")
+    if any(c in p for c in '"\r\n%') or not re.match(r"^[A-Za-z]:\\", p):
+        die(f"Windows remote path must be absolute like C:/work/src (no quotes or %): {p!r}")
+    return p
+
+
+def win_tmp():
+    d = os.environ.get("RUNGPU_WIN_TMP", "C:\\ProgramData\\rungpu")
+    if not re.match(r"^[A-Za-z]:\\[A-Za-z0-9_.\\ -]*$", d):
+        die("RUNGPU_WIN_TMP must be a drive path of letters, digits and _ . \\ - only")
+    return d
+
+
+def win_mkdir_cmd(dest):
+    return win_ps(f"New-Item -ItemType Directory -Force -Path {ps_quote(win_path(dest))} | Out-Null")
+
+
+def win_untar_cmd(dest):
+    """Plain `tar` command line: parses the same under cmd.exe and PowerShell default shells."""
+    return f"tar -xzf - -C {win_q(dest)}"
+
+
+def win_manifest_script(parent, base):
+    """Prints '<sha256>  <path relative to parent, / separators>' for every file under parent\\base."""
+    return (f"Set-Location -LiteralPath {ps_quote(parent)}\n"
+            f"$root = (Get-Location).ProviderPath.TrimEnd('\\')\n"
+            f"$it = Get-Item -LiteralPath {ps_quote(base)}\n"
+            "$fs = if ($it.PSIsContainer) { Get-ChildItem -LiteralPath $it.FullName -Recurse -File -Force } else { @($it) }\n"
+            "foreach ($f in ($fs | Sort-Object FullName)) {\n"
+            "  $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLower()\n"
+            "  $r = $f.FullName.Substring($root.Length).TrimStart('\\').Replace('\\', '/')\n"
+            "  [Console]::Out.Write(\"$h  $r`n\") }\n")
+
+
+def win_split(remote):
+    import ntpath
+    p = win_path(remote).rstrip("\\")
+    parent, base = ntpath.split(p)
+    if not base:
+        die(f"cannot fetch a whole drive: {remote!r}")
+    return parent, base
+
+
+def win_run_cmd(argv, R):
+    """run.cmd: the command (a cmd.exe command line built from argv) with output to R\\log, then
+    its exit code to R\\rc (written via rc.tmp + move, so rc only ever appears complete)."""
+    line = subprocess.list2cmdline(argv)
+    if any(ord(c) > 126 or c in "\r\n" for c in line):
+        die("on Windows the command must be printable ASCII on one line")
+    return ("@echo off\r\n"
+            f'{line} > "{R}\\log" 2>&1 < NUL\r\n'
+            f'> "{R}\\rc.tmp" echo %ERRORLEVEL%\r\n'
+            f'move /y "{R}\\rc.tmp" "{R}\\rc" > NUL\r\n')
+
+
+def win_start_script(R, run_cmd):
+    """Write run.cmd and start it through WMI (Win32_Process.Create), which puts it outside the
+    ssh session's job object so it keeps running if ssh drops; its pid goes to R\\pid."""
+    b = base64.b64encode(run_cmd.encode("ascii")).decode()
+    return (f"$R = {ps_quote(R)}\n"
+            "New-Item -ItemType Directory -Force -Path $R | Out-Null\n"
+            f"[IO.File]::WriteAllBytes(\"$R\\run.cmd\", [Convert]::FromBase64String('{b}'))\n"
+            "$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            "-Arguments @{CommandLine = \"cmd.exe /d /c `\"$R\\run.cmd`\"\"; CurrentDirectory = $R}\n"
+            "if ($p.ReturnValue -ne 0) { [Console]::Error.Write(\"Win32_Process.Create failed: $($p.ReturnValue)\"); exit 1 }\n"
+            "Set-Content -LiteralPath \"$R\\pid\" -Value $p.ProcessId -Encoding ascii\n")
+
+
+WIN_POLL_MAX = 4 << 20      # bytes of log per poll
+
+
+def win_poll_script(R, off):
+    """Base64 of the log from byte `off` (at most WIN_POLL_MAX); exit 10 once rc exists AND the
+    whole log has been sent. rc is checked BEFORE reading so a finished run's log is complete."""
+    return (f"$R = {ps_quote(R)}; $off = {int(off)}\n"
+            "$done = Test-Path -LiteralPath \"$R\\rc\"; $b = [byte[]]@(); $more = $false\n"
+            "if (Test-Path -LiteralPath \"$R\\log\") {\n"
+            "  $f = [IO.File]::Open(\"$R\\log\", 'Open', 'Read', 'ReadWrite')\n"
+            "  try { $n = [Math]::Max(0, [Math]::Min($f.Length - $off, " + str(WIN_POLL_MAX) + "))\n"
+            "    $more = ($f.Length - $off) -gt $n\n"
+            "    if ($n -gt 0) { $null = $f.Seek($off, 'Begin'); $b = New-Object byte[] $n; $r = 0\n"
+            "      while ($r -lt $n) { $k = $f.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }\n"
+            "      if ($r -lt $n) { $b = $b[0..($r - 1)] } } }\n"
+            "  finally { $f.Close() } }\n"
+            "[Console]::Out.Write([Convert]::ToBase64String($b))\n"
+            "if ($done -and -not $more) { exit 10 } else { exit 0 }\n")
+
+
+def win_kill_script(R):
+    return (f"$R = {ps_quote(R)}\n"
+            "$p = (Get-Content -LiteralPath \"$R\\pid\" -ErrorAction SilentlyContinue | Select-Object -First 1)\n"
+            "if ($p) { & taskkill.exe /T /F /PID $p 2>&1 | Out-Null }\n"
+            "Start-Sleep -Seconds 2\n"
+            "if (-not (Test-Path -LiteralPath \"$R\\rc\")) { Set-Content -LiteralPath \"$R\\rc\" -Value 124 -Encoding ascii }\n"
+            "exit 0\n")
+
+
+def win_finish_script(R):
+    """'<rc> <sha256 of log>'"""
+    return (f"$R = {ps_quote(R)}\n"
+            "$rc = (Get-Content -LiteralPath \"$R\\rc\" | Select-Object -First 1).Trim()\n"
+            "$h = (Get-FileHash -Algorithm SHA256 -LiteralPath \"$R\\log\").Hash.ToLower()\n"
+            "[Console]::Out.Write(\"$rc $h\")\n")
+
+
+def win_run_detached(ep, argv, timeout, logpath, rid):
+    """Windows twin of run_detached: same contract -> (exit_code, log_verified)."""
+    R = f"{win_tmp()}\\rungpu-{rid}"
+    r = rssh(ep, win_ps(win_start_script(R, win_run_cmd(argv, R))))
+    if r.returncode:
+        raise RuntimeError("could not start the command: " + r.stderr.decode(errors="replace")[:200])
+    off = fails = 0
+    killed = False
+    deadline = time.time() + timeout
+    with open(logpath, "wb") as lf:
+        while True:
+            r = rssh(ep, win_ps(win_poll_script(R, off)), timeout=90)
+            chunk = None
+            if r.returncode in (0, 10):
+                try:
+                    chunk = base64.b64decode(b"".join(r.stdout.split()), validate=True)
+                except ValueError:
+                    chunk = None
+            if chunk is not None:
+                fails = 0
+                if chunk:
+                    lf.write(chunk)
+                    lf.flush()
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    off += len(chunk)
+                if r.returncode == 10:
+                    break
+                if len(chunk) >= WIN_POLL_MAX:
+                    continue
+            else:
+                fails += 1
+                if fails >= 40:
+                    raise RuntimeError("lost contact with the instance (ssh failing for several minutes)")
+            if time.time() > deadline and not killed:
+                print(f"\nrungpu: --timeout {timeout}s reached, killing the command", file=sys.stderr)
+                rssh(ep, win_ps(win_kill_script(R)))
+                killed = True
+            time.sleep(3)
+    out = rssh(ep, win_ps(win_finish_script(R))).stdout.decode(errors="replace").split()
+    try:
+        rc = int(out[0])
+    except (IndexError, ValueError):
+        rc = 1
+    return rc, len(out) > 1 and out[1] == sha256_file(logpath)
+
+
+LIST_FAILED = []   # providers whose listing failed in this process (reported, not fatal)
+
+
+def _list_one(name, fn):
+    """One provider's listing. A provider that errors (bad/expired key, outage) is reported on
+    stderr and skipped so the others still list; callers can see it in LIST_FAILED."""
+    try:
+        return fn()
+    except SystemExit:           # die() already printed the reason
+        LIST_FAILED.append(name)
+        print(f"rungpu: WARNING: {name} NOT listed (skipped); anything there is not shown", file=sys.stderr)
+    except ApiError as e:
+        LIST_FAILED.append(name)
+        print(f"rungpu: WARNING: {name} NOT listed (skipped): {e}", file=sys.stderr)
+    return []
+
+
+def list_pods(providers=None):
+    """All rungpu-* pods/instances at every provider whose key file exists (or only `providers`).
+    A provider that fails is skipped with a warning; if none could be listed at all, that is fatal."""
+    out, have, ok = [], False, 0
+    for name, fn in (("runpod", list_runpod_pods), ("vast", list_vast_pods),
+                     ("digitalocean", list_do_pods), ("quickpod", list_qp_pods), ("ec2", list_ec2_pods)):
+        if (providers and name not in providers) or not have_key(name):
+            continue
+        have = True
+        n = len(LIST_FAILED)
+        out += _list_one(name, fn)
+        ok += len(LIST_FAILED) == n
+    if not have:
+        die(f"no API key: put one in {KEY_FILE} (RunPod), {VAST_KEY_FILE} (Vast) and/or "
+            f"{DO_KEY_FILE} (DigitalOcean), {QP_KEY_FILE} (QuickPod); EC2 is listed once `rungpu ec2-setup --enable` wrote {EC2_CONF}")
+    if not ok:
+        die("no provider could be listed (see warnings above)")
+    return out
+
+
+def get_pod(pid):
+    if is_ec2(pid):
+        inst = ec2_get(pid)
+        if inst is None or not ec2_ours(inst):
+            die(f"{pid} is not a {EC2_TAG[0]}={EC2_TAG[1]}-tagged {GUARD}* instance")
+        return ec2_view(inst, ec2_split(pid)[0])
+    if is_qp(pid):
+        p = next((x for x in qp_pods() if qp_pod_uuid(x) == qp_uuid(pid)), None)
+        if p is None or not qp_name(p).startswith(GUARD):
+            die(f"{pid} is not a {GUARD}* QuickPod pod of this account")
+        try:
+            r = qp_status(pid, soft=True)
+        except ApiError:
+            r = {}                       # no endpoint yet; the caller sees status/ssh from the listing alone
+        return qp_view(p, qp_endpoint(r) if qp_state(r.get("state")) == "RUNNING" else None, r.get("state"))
+    if is_do(pid):
+        d = do_get(pid)
+        if not do_ours(d):
+            die(f"{pid} is not a '{DO_TAG}'-tagged {GUARD}* droplet")
+        return do_view(d, pid)
+    return vast_view(vast_get(pid), pid) if is_vast(pid) else api("GET", f"/pods/{pid}")
+
+
+def terminate_id(pid):
+    if is_ec2(pid):
+        ec2_destroy(pid)
+    elif is_do(pid):
+        do_destroy(pid)
+    elif is_qp(pid):
+        qp_destroy(pid)
+    elif is_vast(pid):
+        r = vapi("DELETE", f"/instances/{vast_n(pid)}/")
+        if isinstance(r, dict) and r.get("success") is False:
+            die(f"destroy {pid} failed: {r.get('msg') or r.get('error')}")
+    else:
+        api("POST", f"/pods/{pid}/action", {"action": "terminate"})
+
+
+def resolve(ref):
+    """Pod by id or by unique name-prefix, restricted to rungpu-* pods."""
+    pods = [p for p in list_pods() if p["id"] == ref or p["name"].startswith(ref)]
+    if not pods:
+        die(f"no rungpu-* machine matches {ref!r}")
+    if len(pods) > 1:
+        die(f"{ref!r} is ambiguous: " + ", ".join(p["name"] for p in pods))
+    # the RunPod list response omits ssh.direct; fetch the single pod for the live mapping
+    return get_pod(pods[0]["id"])
+
+
+def ssh_endpoint(pod):
+    """Direct (real sshd) endpoint: supports exec, tar, rsync."""
+    d = (pod.get("ssh") or {}).get("direct")
+    return dict(d, kind="direct") if d else None
+
+
+def proxy_endpoint(pod):
+    """RunPod's SSH proxy: works without a public IP but carries an interactive PTY shell
+    only. rungpu talks to it through proxy_exec (here-doc programs fed to bash)."""
+    x = (pod.get("ssh") or {}).get("proxy")
+    return dict(x, kind="proxy") if x else None
+
+
+SSH_LAST_ERR = ""      # ssh's stderr from the latest ssh_ready() probe
+
+
+def ssh_ready(ep):
+    global SSH_LAST_ERR
+    if ep.get("kind") == "proxy":
+        SSH_LAST_ERR = ""
+        return proxy_exec(ep, "true", timeout=90)[0] == 0
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-p", str(ep["port"])] + SSH_OPTS
+                       + [ep_target(ep), "exit 0" if is_win(ep) else "true"],
+                       capture_output=True, timeout=60)
+    SSH_LAST_ERR = r.stderr.decode(errors="replace")     # lets a provider tell "key rejected" from "not up yet"
+    return r.returncode == 0
+
+
+def age_min(pod):
+    t = pod.get("createdAt")
+    if not t:
+        return None
+    try:
+        d = datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (datetime.now(timezone.utc) - d).total_seconds() / 60
+
+
+# ---------------------------------------------------------------- commands
+
+def cloud_list(cloud):
+    """--cloud any = both tiers, community first."""
+    return ["community", "secure"] if cloud == "any" else [cloud]
+
+
+def cmd_gpus(a):
+    prov = getattr(a, "provider", "runpod")
+    rows = []
+    if prov in ("runpod", "any") and (prov == "runpod" or have_key("runpod")):
+        for c in cloud_list(a.cloud):
+            q = {"include": "AVAILABILITY", "product": "POD", "cloud": c.upper()}
+            if a.min_cuda:
+                q["minCudaVersion"] = a.min_cuda
+            r = api("GET", "/catalog/gpus", query=q)
+            for g in scope_cuda(items(r, "gpus"), a.min_cuda, a.max_cuda):
+                if a.vendor and g.get("manufacturer", "").lower() != a.vendor.lower():
+                    continue
+                if g.get("memory", 0) < a.min_mem:
+                    continue
+                price = (g.get("price") or {}).get(c)
+                if price is None or g.get("availability") in (None, "NONE"):
+                    continue
+                if getattr(a, "max_price", None) and price > a.max_price:
+                    continue
+                rows.append((price, c if prov == "runpod" else f"runpod:{c}", g["availability"],
+                             g.get("memory", 0), g.get("manufacturer", "?"), g["id"]))
+    if prov in ("vast", "any") and (prov == "vast" or have_key("vast")):
+        cap = getattr(a, "max_price", None) or 1000.0
+        offers = vast_offers(a.cloud, 1, cap, 20, a.min_mem, a.min_cuda,
+                             getattr(a, "min_reliability", 0.95), getattr(a, "min_inet_down", 50))
+        best = {}
+        for o in offers:
+            n = int(o.get("num_gpus") or 1)
+            if a.max_cuda and o.get("cuda_max_good") and float(o["cuda_max_good"]) > float(a.max_cuda):
+                continue
+            vendor = "AMD" if str(o.get("gpu_arch") or "nvidia").lower().startswith("amd") else "NVIDIA"
+            if a.vendor and vendor.lower() != a.vendor.lower():
+                continue
+            key = (o.get("gpu_name"), "secure" if o.get("datacenter") else "community")
+            price = float(o.get("dph_total") or 0) / n
+            cnt = best.get(key, (price, 0, o))[1] + 1
+            if key not in best or price < best[key][0]:
+                best[key] = (price, cnt, o)
+            else:
+                best[key] = (best[key][0], cnt, best[key][2])
+        for (name, c), (price, cnt, o) in best.items():
+            rows.append((price, f"vast:{c}", f"{cnt} offer{'s' if cnt != 1 else ''}",
+                         round((o.get("gpu_ram") or 0) / 1000), "AMD" if str(o.get("gpu_arch") or "").lower().startswith("amd") else "NVIDIA",
+                         name))
+    if prov == "quickpod":
+        cap = getattr(a, "max_price", None) or 1000.0
+        best = {}
+        for o in qp_offers(a.cloud, 1, cap, 1, a.min_mem, a.min_cuda, a.max_cuda,
+                           getattr(a, "qp_min_reliability", 80.0), getattr(a, "min_inet_down", 50)):
+            if a.vendor and qp_vendor(o["gpu_type"]).lower() != a.vendor.lower():
+                continue
+            key = (o["gpu_type"], "secure" if (o.get("_machines") or {}).get("secure_host") else "community")
+            price = float(o["hourly_cost"])
+            cnt, lo, _ = best.get(key, (0, price, 0))
+            best[key] = (cnt + 1, min(lo, price), round((o.get("gpu_vram") or 0) / 1000))
+        for (name, c), (cnt, price, mem) in best.items():
+            rows.append((price, f"qp:{c}", f"{cnt} offer{'s' if cnt != 1 else ''}", mem, qp_vendor(name), name))
+    if prov in ("digitalocean", "any") and (prov == "digitalocean" or have_key("digitalocean")):
+        a.count = 1
+        for e in do_entries(a):
+            if (a.vendor and e["manufacturer"].lower() != a.vendor.lower()) or e["memory"] < a.min_mem:
+                continue
+            if getattr(a, "max_price", None) and e["price"]["secure"] > a.max_price:
+                continue
+            rows.append((e["price"]["secure"], "do:secure",
+                         "any region", round(e["memory"]), e["manufacturer"], e["id"]))
+    if prov == "ec2":
+        a.count, a.min_cuda, a.max_cuda = 1, None, None
+        for e in ec2_entries(a, ec2_regions(a)):
+            if (a.vendor and e["manufacturer"].lower() != a.vendor.lower()) or e["memory"] < a.min_mem:
+                continue
+            if getattr(a, "max_price", None) and e["price"]["secure"] > a.max_price:
+                continue
+            rows.append((e["price"]["secure"], f"ec2:{e['_os']}", e["_region"], e["memory"],
+                         e["manufacturer"], f"{e['id']} ({e['_type']})"))
+    rows.sort(key=lambda x: x[0])
+    print(f"{'$/hr':>6}  {'provider:cloud':<16} {'avail':<10} {'GB':>4}  {'vendor':<7} id")
+    for price, lab, avail, mem, vendor, gid in rows:
+        print(f"{price:6.2f}  {lab:<16} {avail:<10} {mem:>4}  {vendor:<7} {gid}")
+
+
+def cmd_ls(a):
+    pods = list_pods([a.provider] if getattr(a, 'provider', None) else None)
+    if a.prefix:
+        pods = [p for p in pods if p["name"].startswith(a.prefix)]
+    for p in pods:
+        m = age_min(p)
+        ep = ssh_endpoint(p)
+        print(f"{p['id']}  {p.get('status', '?'):<12} "
+              f"{('%dm' % m) if m is not None else '?':>6}  "
+              f"{p['name']}  {ep['command'] if ep else ''}")
+    if not pods:
+        print("(no rungpu-* machines)")
+    if LIST_FAILED:
+        print("INCOMPLETE: not listed: " + ", ".join(LIST_FAILED))
+        sys.exit(1)                          # a script that checks the exit code must not take this for "nothing running"
+
+
+def vkey(v):
+    return tuple(int(x) for x in str(v).split("."))
+
+
+def scope_cuda(gpus, lo, hi):
+    """Apply a CUDA range to catalog entries. The API can floor the host CUDA version
+    (minCudaVersion) but has no ceiling, so for --max-cuda we look at the per-version
+    capacity the scoped catalog reports: a type is in stock only if some version within
+    [lo, hi] has capacity, and `_allowed` records those versions for the create call
+    (allowedCudaVersions)."""
+    if not hi:
+        return gpus
+    out = []
+    for g in gpus:
+        ok = [cv["version"] for cv in (g.get("cudaVersions") or [])
+              if cv.get("available") and cv.get("version")
+              and (not lo or vkey(cv["version"]) >= vkey(lo)) and vkey(cv["version"]) <= vkey(hi)]
+        out.append(dict(g, _allowed=ok, **({} if ok else {"availability": "NONE"})))
+    return out
+
+
+def candidates(a):
+    """Ordered (gpu, cloud) candidates, each a catalog entry carrying `_cloud`: every --gpu
+    (exact id or unique substring) in the order given, its cheaper cloud first when
+    --cloud any; then, with --fallback-any, every other GPU of --vendor with at least
+    --min-mem GB that fits --max-price on any requested cloud, cheapest first (skipping
+    --avoid substrings). Availability is scoped per cloud, count and CUDA range."""
+    skip = getattr(a, "skip_clouds", set())
+    clouds = [c for c in cloud_list(a.cloud) if c not in skip]
+    per = {}
+    for c in clouds:
+        # The catalog defaults to the SECURE cloud, count 1 and no CUDA floor; an unscoped
+        # read reports stock that a community / multi-GPU / --min-cuda create can never get.
+        q = {"include": "AVAILABILITY", "product": "POD", "cloud": c.upper(), "count": a.count}
+        if a.min_cuda:
+            q["minCudaVersion"] = a.min_cuda
+        r = api("GET", "/catalog/gpus", query=q, soft=True)
+        per[c] = scope_cuda(items(r, "gpus"), a.min_cuda, getattr(a, "max_cuda", None))
+
+    def cost(g, c):
+        return ((g.get("price") or {}).get(c) or 1e9) * a.count
+    types = {}
+    for c in clouds:
+        for g in per[c]:
+            types.setdefault(g["id"], g)
+    specs = [a.gpu] if isinstance(a.gpu, str) else list(a.gpu)
+    out, seen = [], set()
+
+    def add(g, c, si):
+        if (g["id"], c) not in seen:
+            seen.add((g["id"], c))
+            out.append(dict(g, _cloud=c, _provider="runpod", _spec=si))
+    for si, spec in enumerate(specs):
+        gl = list(types.values())
+        exact = [g for g in gl if g["id"] == spec]
+        hits = exact or [g for g in gl if spec.lower() in g["id"].lower()]
+        if len(hits) > 1:   # "RTX 3090" also matches "RTX 3090 Ti": a name ending in spec wins
+            hits = [g for g in hits if g["id"].lower().endswith(spec.lower())] or hits
+        if not hits and getattr(a, "provider", "runpod") != "runpod":
+            continue        # this spec may exist only at another provider
+        if len(hits) != 1:
+            die(f"--gpu {spec!r} matches {len(hits)} types: " + "; ".join(g["id"] for g in hits[:8]))
+        tid = hits[0]["id"]
+        opts = [(cost(g, c), c, g) for c in clouds for g in per[c] if g["id"] == tid]
+        for _, c, g in sorted(opts, key=lambda t: t[0]):
+            add(g, c, si)
+    if a.fallback_any:
+        avoid = a.avoid or ["MIG"]
+        extra = [(cost(g, c), c, g) for c in clouds for g in per[c]
+                 if (g["id"], c) not in seen
+                 and g.get("manufacturer", "").lower() == a.vendor.lower()
+                 and g.get("memory", 0) >= a.min_mem and cost(g, c) <= a.max_price
+                 and not any(x.lower() in g["id"].lower() for x in avoid)]
+        for _, c, g in sorted(extra, key=lambda t: t[0]):
+            add(g, c, None)
+    return out
+
+
+VAST_TRIES_PER_PASS = 6     # offers tried per poll: Vast rate-limits create (min interval ~4.5 s)
+
+
+def _norm(s):
+    return re.sub(r"[\s_]+", " ", str(s)).strip().lower()
+
+
+def vast_offers(cloud, count, max_price, disk, min_mem, min_cuda, min_reliability, min_inet_down,
+                soft=False, limit=200):
+    """Rentable Vast offers, cheapest first. `cloud`: secure = datacenter hosts only,
+    community = non-datacenter hosts, any = both. gpu_ram is in MB, dph_total is $/hour for
+    the whole offer (num_gpus GPUs, including `disk` GB of storage)."""
+    body = {"verified": {"eq": True}, "rentable": {"eq": True}, "num_gpus": {"eq": count},
+            "dph_total": {"lte": max_price}, "reliability": {"gte": min_reliability},
+            "disk_space": {"gte": disk}, "allocated_storage": disk, "direct_port_count": {"gte": 1},
+            "inet_down": {"gte": min_inet_down}, "type": "ondemand",
+            "order": [["dph_total", "asc"]], "limit": limit}
+    if min_mem:
+        body["gpu_ram"] = {"gte": int(min_mem * 1000)}
+    if min_cuda:
+        body["cuda_max_good"] = {"gte": float(min_cuda)}
+    if cloud == "secure":
+        body["datacenter"] = {"eq": True}
+    elif cloud == "community":
+        body["datacenter"] = {"eq": False}
+    r = vapi("POST", "/bundles/", body, soft=soft)
+    return (r or {}).get("offers") or []
+
+
+def _spec_hits(names, specs):
+    """For each --gpu spec, the set of names it selects: exact (normalised) match, else substring;
+    "RTX 3090" also matches "RTX 3090 Ti", so a name ending in the spec wins."""
+    out = []
+    for spec in specs:
+        s = _norm(spec)
+        hits = [n for n in names if _norm(n) == s] or [n for n in names if s in _norm(n)]
+        if len(hits) > 1:
+            hits = [n for n in hits if _norm(n).endswith(s)] or hits
+        out.append(set(hits))
+    return out
+
+
+def vast_candidates(a):
+    """Vast offers as candidates, shaped like the RunPod ones: each --gpu spec's offers first
+    (cheapest first), then with --fallback-any every other suitable offer by price."""
+    offers = vast_offers(a.cloud, a.count, a.max_price, a.disk, 0, a.min_cuda,
+                         getattr(a, "min_reliability", 0.95), getattr(a, "min_inet_down", 50), soft=True)
+    specs = [a.gpu] if isinstance(a.gpu, str) else list(a.gpu)
+    names = sorted({o.get("gpu_name") for o in offers if o.get("gpu_name")})
+    hits_by_spec = _spec_hits(names, specs)
+    avoid = a.avoid or ["MIG"]
+    out = []
+    for o in offers:
+        gname = o.get("gpu_name")
+        if not gname or o.get("id") is None:
+            continue
+        n = int(o.get("num_gpus") or 1)
+        price = float(o.get("dph_total") or 0) / n
+        label = a.cloud if a.cloud != "any" else ("secure" if o.get("datacenter") else "community")
+        mem = (o.get("gpu_ram") or 0) / 1000.0
+        vendor = "AMD" if str(o.get("gpu_arch") or "nvidia").lower().startswith("amd") else "NVIDIA"
+        idx = next((i for i, hs in enumerate(hits_by_spec) if gname in hs), None)
+        if idx is None:
+            if not a.fallback_any:
+                continue
+            if (vendor.lower() != a.vendor.lower() or mem < a.min_mem
+                    or any(x.lower() in gname.lower() for x in avoid)):
+                continue
+        if getattr(a, "max_cuda", None) and o.get("cuda_max_good") and \
+                float(o["cuda_max_good"]) > float(a.max_cuda):
+            continue
+        out.append({"id": gname, "memory": round(mem, 1), "manufacturer": vendor, "availability": "LOW",
+                    "price": {label: price}, "_cloud": label, "_provider": "vast", "_offer": o["id"],
+                    "_spec": idx, "_geo": o.get("geolocation"), "_machine": o.get("machine_id")})
+    out.sort(key=lambda g: (g["_spec"] if g["_spec"] is not None else 10 ** 6, g["price"][g["_cloud"]]))
+    return out
+
+
+_vast_cache = None            # (time, key, candidates) of the last Vast search
+_vast_blocked_until = 0.0     # no Vast search before this time (429 retry_after)
+
+
+def _vast_key(a):
+    """Everything that shapes a Vast search, so a cached result is only reused for the same query."""
+    g = a.gpu if isinstance(a.gpu, str) else tuple(a.gpu or ())
+    return tuple(repr(getattr(a, k, None)) for k in (
+        "cloud", "count", "max_price", "disk", "min_cuda", "max_cuda", "min_reliability", "min_inet_down",
+        "fallback_any", "vendor", "min_mem", "avoid")) + (repr(g),)
+
+
+def candidates_all(a):
+    """Candidates for --provider, merged by spec order then price: runpod, vast, digitalocean, or (only when named
+    explicitly, never in "any") quickpod and ec2. With --provider any a provider whose key file is missing, or
+    that is down, is skipped."""
+    prov = getattr(a, "provider", "runpod")
+    out, errs = [], []
+    if prov == "runpod" or (prov == "any" and have_key("runpod")):
+        try:
+            out += candidates(a)
+        except ApiError as e:
+            errs.append(e)
+    if prov == "vast" or (prov == "any" and have_key("vast")):
+        # Every Vast search reads up to 200 rows and Vast allows a fixed number of rows per day
+        # (HTTP 429 search_quota_exceeded), so while polling for capacity reuse the last result for
+        # --vast-poll-interval seconds, and stay off Vast until its own retry_after has passed.
+        global _vast_cache, _vast_blocked_until
+        now = time.time()
+        if now < _vast_blocked_until:
+            errs.append(ApiError(429, f"Vast search quota exhausted; not querying Vast for another "
+                                      f"{int(_vast_blocked_until - now)} s"))
+        elif (_vast_cache and _vast_cache[1] == _vast_key(a)
+              and now - _vast_cache[0] < getattr(a, "vast_poll_interval", 120)):
+            out += _vast_cache[2]
+        else:
+            try:
+                vc = vast_candidates(a)
+                _vast_cache = (now, _vast_key(a), vc)
+                out += vc
+            except ApiError as e:
+                if e.status == 429:
+                    m = re.search(r'"retry_after"\s*:\s*(\d+)', e.text or "")
+                    _vast_blocked_until = now + (int(m.group(1)) if m else 3600)
+                errs.append(e)
+    if prov == "digitalocean" or (prov == "any" and have_key("digitalocean")):
+        try:
+            out += do_candidates(a)
+        except ApiError as e:
+            errs.append(e)
+    if prov == "quickpod":              # explicit only: not part of the ranked "any" list
+        try:
+            out += qp_candidates(a)
+        except ApiError as e:
+            errs.append(e)
+    if prov == "ec2":                   # never part of "any": EC2 is used only when asked for by name
+        try:
+            out += ec2_candidates(a)
+        except ApiError as e:
+            errs.append(e)
+    if errs and not out:
+        raise errs[0]
+    if prov == "any":
+        out.sort(key=lambda g: (g["_spec"] if g.get("_spec") is not None else 10 ** 6,
+                                g["price"][g["_cloud"]]))
+    return out
+
+
+def vast_create(a, g, name):
+    """Rent one Vast offer as an ssh_direct instance labelled `name`. Raises ApiError when
+    Vast refuses. cancel_unavail: if it cannot start right now, fail instead of leaving a
+    stopped instance behind. The response also carries an `instance_api_key`; it is never
+    read, stored or printed."""
+    body = {"image": a.image, "disk": a.disk, "label": name, "runtype": "ssh_direct",
+            "cancel_unavail": True}
+    if a.env:
+        body["env"] = " ".join(f"-e {kv}" for kv in a.env)
+    refuse_key_leak("the Vast instance creation request (image/env/label)", json.dumps(body))
+    r = vapi("PUT", f"/asks/{g['_offer']}/", body, soft=True)
+    if not isinstance(r, dict) or r.get("success") is False or not r.get("new_contract"):
+        raise ApiError(400, json.dumps({k: (r or {}).get(k) for k in ("error", "msg")}
+                                       if isinstance(r, dict) else {"error": "unexpected response"}))
+    return {"id": f"vast:{r['new_contract']}"}
+
+
+_TRANSIENT_STATUS = (0, 429, 500, 502, 503, 504)    # worth another pass, not an error
+
+
+class _Sweep:
+    """What one pass over the candidates learned: the machine if one was created, a retryable error that ends the
+    pass, and, per provider, which offers/types were refused (for the "nothing available" message)."""
+
+    def __init__(self):
+        self.pod = None
+        self.transient = None
+        self.refused = {}
+        self.tries = {}
+
+    def refuse(self, provider, what):
+        self.refused.setdefault(provider, []).append(what)
+
+
+def _try_runpod(a, g, name, sw):
+    """One RunPod create. A refusal is recorded in `sw`, a retryable error sets sw.transient, anything else is fatal."""
+    body = {
+        "name": name,
+        "cloud": g["_cloud"].upper(),
+        "gpu": {"id": g["id"], "count": a.count},
+        "image": a.image,
+        "disk": a.disk,
+        "ports": ["22/tcp"],
+        "startSsh": True,
+    }
+    if getattr(a, "max_cuda", None):   # allowedCudaVersions excludes minCudaVersion
+        body["gpu"]["allowedCudaVersions"] = g["_allowed"]
+    elif a.min_cuda:
+        body["gpu"]["minCudaVersion"] = a.min_cuda
+    if a.env:
+        body["env"] = dict(kv.split("=", 1) for kv in a.env)
+    refuse_key_leak("the machine creation request (image/env/name)", json.dumps(body))
+    try:
+        return api("POST", "/pods", body, soft=True)
+    except ApiError as e:
+        if e.status == 400 and any(k in e.text.lower() for k in CAPACITY_WORDS):
+            sw.refuse("runpod", g["id"])
+        elif e.status == 402:
+            die(f"POST /pods -> {e}  (insufficient RunPod balance)")
+        elif e.status in _TRANSIENT_STATUS:
+            sw.transient = f"transient error ({e})"
+        else:
+            die(f"POST /pods -> {e}")
+    return None
+
+
+def _try_vast(a, g, name, sw):
+    try:
+        return vast_create(a, g, name)
+    except ApiError as e:
+        if e.status in (404, 410) or (e.status == 400 and any(k in e.text.lower() for k in CAPACITY_WORDS)):
+            sw.refuse("vast", f"{g['id']}#{g['_offer']}")        # taken first: offers change constantly
+        elif e.status in _TRANSIENT_STATUS:
+            sw.transient = f"transient error ({e})"
+        else:
+            die(f"Vast create -> HTTP {e.status}: {e.text[:200]}  (check the Vast key and balance)")
+    return None
+
+
+def _try_quickpod(a, g, name, sw):
+    try:
+        return qp_create(a, g, name)
+    except ApiError as e:
+        if any(k in e.text.lower() for k in QP_FUNDS_WORDS):
+            die(f"QuickPod create -> HTTP {e.status}: {e.text[:200]}  (check the QuickPod credit; nothing was created)")
+        if e.status in _TRANSIENT_STATUS:
+            sw.transient = f"transient error ({e})"
+            return None
+        if e.status in (401, 403):
+            die(f"QuickPod create -> HTTP {e.status}: {e.text[:200]}  (the key needs the "
+                f"pods:write scope: `rungpu quickpod-setup`)")
+        # 400/404/406/409/410...: the offer was taken or is not rentable; show why and go on
+        sw.refuse("quickpod", f"{g['id']}#{g['_offer']}")
+        print(f"rungpu: QuickPod refused offer {g['_offer']} ({g['id']}): HTTP {e.status} {e.text[:160]}", file=sys.stderr)
+    return None
+
+
+def _try_digitalocean(a, g, name, sw):
+    try:
+        return do_create(a, g, name)
+    except DoNoCapacity:
+        sw.refuse("digitalocean", g["_slug"])
+    except ApiError as e:
+        if e.status in _TRANSIENT_STATUS:
+            sw.transient = f"transient error ({e})"
+        elif "gpu limit" in e.text.lower():
+            die(f"DigitalOcean create -> HTTP {e.status}: {e.text[:200]}  (the account's GPU droplet "
+                f"quota does not allow this; request GPU access/a higher limit from DigitalOcean "
+                f"support or the console; nothing was created)")
+        else:
+            die(f"DigitalOcean create -> HTTP {e.status}: {e.text[:200]}  (check the token scopes "
+                f"droplet:create/read/delete and that your ssh key is registered: `rungpu do-setup`)")
+    return None
+
+
+def _try_ec2(a, g, name, sw):
+    try:
+        return ec2_create(a, g, name)
+    except ApiError as e:
+        code = ec2_code(e)
+        if code in EC2_CAPACITY_CODES:
+            sw.refuse("ec2", f"{g['_type']}@{g['_region']}")
+        elif e.status in _TRANSIENT_STATUS or code in ("RequestLimitExceeded", "InternalError"):
+            sw.transient = f"transient error ({e})"
+        elif code in EC2_QUOTA_CODES:
+            die(f"EC2 create -> {e.text[:300]}  (the account's on-demand GPU vCPU quota in {g['_region']} "
+                f"is too low: request an increase in Service Quotas; `rungpu ec2-setup` shows it; "
+                f"nothing was created)")
+        else:
+            die(f"EC2 create -> {e.text[:300]}  (check `rungpu ec2-setup --region {g['_region']}`; "
+                f"nothing was created)")
+    return None
+
+
+def _acquire_plan(provider):
+    """-> (function that tries ONE create, creates tried per pass or None, pause in seconds between tries).
+    Looked up at call time so a limit changed at run time (or in a test) is honoured."""
+    return {"runpod": (_try_runpod, None, 0),
+            "vast": (_try_vast, VAST_TRIES_PER_PASS, 5),         # Vast rate-limits creates (min interval ~4.5 s)
+            "quickpod": (_try_quickpod, QP_TRIES_PER_PASS, 3),
+            "digitalocean": (_try_digitalocean, None, 0),
+            "ec2": (_try_ec2, None, 0)}[provider]
+
+
+# what to say when a pass found only refusals, first provider with refusals wins
+_REFUSED_REASON = (
+    ("vast", lambda r: f"{len(r)} Vast offer(s) were taken before the create landed"),
+    ("quickpod", lambda r: f"QuickPod refused {len(r)} offer(s) (see above)"),
+    ("ec2", lambda r: f"EC2 had no capacity for {', '.join(r)}"),
+    ("digitalocean", lambda r: f"DigitalOcean refused every region for {', '.join(r)}"),
+)
+
+
+def acquire(a, t_start, deadline):
+    """Rent the first candidate GPU that is actually placeable -> (pod, gpu, name, hourly).
+    A RunPod candidate listed in stock whose create RunPod refuses is skipped; if every
+    in-stock RunPod candidate is refused, exit 4 at once ("try a different GPU type"). A Vast
+    offer that was taken first is simply skipped (offers change constantly) and the next is
+    tried. If nothing is in stock, poll every --poll-interval until --wait-for-capacity runs
+    out (exit 4). No pod exists on exit 4, so nothing is billed. Each provider's create and
+    its error handling live in its own _try_* function (see _acquire_plan)."""
+    while True:
+        cat_err = None
+        try:
+            cands = candidates_all(a)
+        except ApiError as e:
+            if e.status in (401, 403):
+                die(f"catalog/offers -> {e}")
+            cands, cat_err = None, e
+        sw, afford = _Sweep(), 0
+        for g in cands or []:
+            price = (g.get("price") or {}).get(g["_cloud"])
+            hourly = (price or 0) * a.count
+            if price is None or hourly > a.max_price:
+                continue
+            afford += 1
+            if g.get("availability") in (None, "NONE"):
+                continue
+            name = f"{a.prefix}{a.task}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
+            try_create, limit, pause = _acquire_plan(g["_provider"])
+            n = sw.tries.get(g["_provider"], 0)
+            if limit is not None and n >= limit:
+                continue
+            if n and pause:
+                time.sleep(pause)
+            sw.tries[g["_provider"]] = n + 1
+            sw.pod = try_create(a, g, name, sw)
+            if sw.pod or sw.transient:
+                break
+        pod, transient = sw.pod, sw.transient
+        if pod:
+            break
+        if cands is not None and not afford:
+            die(f"no candidate GPU on {a.cloud} fits --max-price ${a.max_price:.2f} "
+                f"(asked for {a.gpu!r}; see `rungpu gpus --cloud {a.cloud}`)")
+        refused = sw.refused.get("runpod")
+        if refused and not transient:
+            die(f"RunPod could not place {', '.join(refused)} although listed in stock; "
+                f"try a different GPU type"
+                + ("" if a.fallback_any else " (or pass --fallback-any to accept any suitable one)"),
+                NO_CAPACITY)
+        waited = time.time() - t_start
+        reason = transient or (f"{afford} candidate(s) fit, none in stock" if cands is not None
+                               else f"catalog unavailable: {str(cat_err)[:160]}")
+        if not transient:
+            for provider, say in _REFUSED_REASON:
+                if sw.refused.get(provider):
+                    reason = say(sw.refused[provider])
+                    break
+        if time.time() >= deadline:
+            die(f"no capacity for {a.gpu!r} on {a.cloud} ({reason}) after {int(waited)}s; "
+                f"nothing was created or billed", NO_CAPACITY)
+        print(f"rungpu: waiting for GPU on {a.cloud}: {reason} "
+              f"[{int(waited)}s of {a.wait_for_capacity}s]", file=sys.stderr)
+        time.sleep(max(1, min(a.poll_interval, deadline - time.time())))
+    where = g["_cloud"] if g["_provider"] == "runpod" else f"{g['_provider']}/{g['_cloud']}"
+    if pod.get("region"):
+        where += f"/{pod['region']}"
+    print(f"creating {name}: {g['id']} x{a.count} on {where}, ${hourly:.2f}/hr", file=sys.stderr)
+    return pod, g, name, hourly
+
+
+class NoDirectSsh(Exception):
+    pass
+
+
+def vast_await_ssh(a, pid):
+    """Wait for a Vast instance to run and accept our ssh login. Tries its public ip + mapped
+    port first, then Vast's ssh relay; both are real sshd, so the normal tar transport works."""
+    deadline = time.time() + a.wait
+    while time.time() < deadline:
+        try:
+            v = vast_get(pid, soft=True)
+        except ApiError as e:
+            if e.status in (0, 429, 500, 502, 503, 504):
+                time.sleep(10)
+                continue
+            raise RuntimeError(f"Vast instance lookup failed: {e}")
+        if not v:
+            raise RuntimeError("the Vast instance disappeared")
+        st = vast_state(v)
+        print(f"  {v.get('actual_status') or 'provisioning'}", file=sys.stderr)
+        if st == "RUNNING":
+            for ep in vast_endpoints(v):
+                if ssh_ready(ep):
+                    return ep
+        if st in ("EXITED", "ERROR"):
+            raise RuntimeError(f"Vast instance went to {v.get('actual_status')}: "
+                               f"{str(v.get('status_msg') or '')[:200]}")
+        time.sleep(10)
+    raise RuntimeError(f"not ready after {a.wait}s")
+
+
+def await_ssh(a, pid):
+    """Wait for RUNNING plus a usable ssh endpoint, per --transport:
+      direct: only the real sshd; a host that never publishes 22/tcp (community hosts
+              without a public IP) raises NoDirectSsh so the caller can try another host.
+      auto:   direct if it appears; otherwise, after --ssh-grace, the SSH proxy.
+      proxy:  always the SSH proxy (slow push ~55 KB/s, but works without a public IP)."""
+    if is_ec2(pid):
+        return ec2_await_ssh(a, pid)
+    if is_do(pid):
+        return do_await_ssh(a, pid)
+    if is_qp(pid):
+        return qp_await_ssh(a, pid)
+    if is_vast(pid):
+        return vast_await_ssh(a, pid)
+    mode = getattr(a, "transport", "auto")
+    deadline = time.time() + a.wait
+    running_since = None
+    while time.time() < deadline:
+        p = api("GET", f"/pods/{pid}")
+        st = p.get("status")
+        ep = ssh_endpoint(p) if mode != "proxy" else None
+        pe = proxy_endpoint(p)
+        print(f"  {st}" + (" (no direct ssh yet)" if st == "RUNNING" and not ep and mode != "proxy" else ""),
+              file=sys.stderr)
+        if st == "RUNNING":
+            running_since = running_since or time.time()
+            if ep and ssh_ready(ep):
+                return ep
+            waited = time.time() - running_since
+            if pe and (mode == "proxy" or (mode == "auto" and not ep and waited > a.ssh_grace)):
+                if ssh_ready(pe):
+                    print("rungpu: using the SSH proxy transport (no direct ssh port): slower, "
+                          "~55 KB/s upload, ~300 KB/s download", file=sys.stderr)
+                    return pe
+            elif mode == "direct" and not ep and waited > a.ssh_grace:
+                raise NoDirectSsh(f"RUNNING for {a.ssh_grace}s with no direct ssh port")
+        if st in ("ERROR", "EXITED", "TERMINATED"):
+            raise RuntimeError(f"machine went to {st}")
+        time.sleep(10)
+    raise RuntimeError(f"not ready after {a.wait}s")
+
+
+@contextlib.contextmanager
+def uninterruptible():
+    """Ignore Ctrl-C / hangup / SIGTERM while a machine is being terminated, so a second signal cannot leave it running."""
+    old = {}
+    for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
+        sig = getattr(signal, n, None)
+        if sig is not None:
+            old[sig] = signal.signal(sig, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
+def create_pod(a):
+    """Create a pod and wait until SSH works -> {"id","name","ep","gpu","hourly","cloud","transport"}.
+
+    --wait-for-capacity SEC polls for stock (see acquire). A host with no direct ssh is
+    terminated and another tried, up to --host-retries times. On any other failure
+    (including Ctrl-C) the pod is terminated unless --keep."""
+    if not a.prefix.startswith(GUARD):
+        die(f"--prefix must start with {GUARD!r}")
+    t_start = time.time()
+    deadline = t_start + a.wait_for_capacity
+    a.pod_left_running = False              # read by cmd_run: is a machine still billing after a failed create?
+    for attempt in range(a.host_retries + 1):
+        try:
+            pod, g, name, hourly = acquire(a, t_start, deadline)
+        except KeyboardInterrupt:
+            print("\nrungpu: interrupted while creating a machine; run `rungpu ls` to check that none was left running",
+                  file=sys.stderr)
+            sys.exit(130)
+        pid = pod["id"]
+        try:
+            ep = await_ssh(a, pid)
+            return {"id": pid, "name": name, "ep": ep, "gpu": g["id"], "hourly": hourly,
+                    "cloud": g["_cloud"], "provider": g["_provider"], "transport": ep["kind"]}
+        except NoDirectSsh as e:
+            print(f"rungpu: {name}: {e}; terminating it and trying another host "
+                  f"({attempt + 1}/{a.host_retries + 1})", file=sys.stderr)
+            a.pod_left_running = True
+            with uninterruptible():
+                terminate_id(pid)
+            a.pod_left_running = False
+            if a.cloud == "any" and g["_cloud"] == "community" and g["_provider"] == "runpod":
+                a.skip_clouds = getattr(a, "skip_clouds", set()) | {"community"}
+                print("rungpu: no public ip on that community host; using the secure cloud "
+                      "for the rest of this run", file=sys.stderr)
+        except BaseException as e:
+            a.pod_left_running = True
+            if not a.keep:
+                print(f"rungpu: {e or type(e).__name__}; terminating {pid} so it does not keep billing", file=sys.stderr)
+                try:
+                    with uninterruptible():
+                        terminate_id(pid)
+                    a.pod_left_running = False
+                except SystemExit:
+                    print(f"rungpu: FAILED to terminate {pid} -- run: rungpu down {pid}", file=sys.stderr)
+            else:
+                print(f"rungpu: {e or type(e).__name__}; --keep set, machine {pid} left running", file=sys.stderr)
+            sys.exit(130 if isinstance(e, KeyboardInterrupt) else 1)
+    die(f"{a.host_retries + 1} hosts in a row offered no direct ssh for {a.gpu!r}; "
+        f"try another GPU type or the secure cloud", NO_CAPACITY)
+
+
+def cmd_up(a):
+    p = create_pod(a)
+    print(json.dumps({"id": p["id"], "name": p["name"], "ssh": p["ep"]["command"],
+                      "transport": p["ep"]["kind"], "provider": p["provider"]}))
+
+
+def terminate(pid, name):
+    try:
+        terminate_id(pid)
+        print(f"rungpu: terminated {pid} {name}", file=sys.stderr)
+    except SystemExit:
+        print(f"rungpu: FAILED to terminate {pid} {name} -- run: rungpu down {pid}", file=sys.stderr)
+        raise
+
+
+shq = shlex.quote       # quote one word for a remote shell line
+
+
+def ssh_cmd(ep):
+    return ["ssh", "-o", "BatchMode=yes", "-p", str(ep["port"])] + SSH_OPTS + [ep_target(ep)]
+
+
+def rtmp():
+    """Scratch dir on the pod (overridable so mock tests never touch the real /tmp)."""
+    d = os.environ.get("RUNGPU_REMOTE_TMP", "/tmp")
+    if not re.match(r"^/[A-Za-z0-9_./-]*$", d):            # it is pasted into remote shell lines unquoted
+        die("RUNGPU_REMOTE_TMP must be an absolute path of letters, digits and _ . / - only")
+    return d
+
+
+_ANSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def _proxy_once(ep, script, files, timeout):
+    """Run `script` on a pod through RunPod's SSH *proxy* -> (rc, stdout, stderr) bytes.
+
+    The proxy refuses exec requests (and rsync/scp/sftp) and only gives an interactive
+    PTY shell, so we feed that shell a program on stdin: the script and any `files`
+    ({remote_path: bytes}) as base64 here-docs, then run it and print stdout/stderr/rc
+    between unique markers, base64-encoded (binary safe). Echo is switched off first and
+    we wait for that to take effect before sending the payload, otherwise the PTY would
+    echo (and slow down) everything we send. rc 255 = transport failure."""
+    n = uuid.uuid4().hex[:10]
+    T, eof = f"{rtmp()}/.rungpu-{n}", f"RUNGPUEOF{n}"
+    script = script.replace("\t", "    ")   # a TAB would trigger readline completion in the PTY shell
+    if any(len(l) > 3500 or l == eof for l in script.split("\n")):
+        raise ValueError("script line too long for a PTY (4095-byte canonical limit)")
+    body = [f"cat > {T}.s <<'{eof}'", script, eof]
+    for path, data in (files or {}).items():
+        body.append(f"mkdir -p {shq(os.path.dirname(path) or '.')}; base64 -d > {shq(path)} <<'{eof}'")
+        enc = base64.encodebytes(data).decode().rstrip("\n")     # 76-column lines
+        if enc:
+            body.append(enc)
+        body.append(eof)
+    body.append(f"bash {T}.s > {T}.o 2> {T}.e < /dev/null; RUNGPU_RC=$?")
+    body.append(f"echo RUNGPU_BEGIN{n}; base64 -w 0 {T}.o; echo; base64 -w 0 {T}.e; echo; "
+                f"echo RUNGPU_END{n}:$RUNGPU_RC; rm -f {T}.s {T}.o {T}.e")
+    body.append("exit")
+    first = f"set +H; stty -echo -onlcr 2>/dev/null; PS1=; PS2=; PROMPT_COMMAND=; echo RUNGPU_RE''ADY{n}"
+    p = subprocess.Popen(["ssh", "-tt", "-o", "BatchMode=yes", "-p", str(ep["port"])] + SSH_OPTS
+                         + [ep_target(ep)],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    buf, ready, done = bytearray(), threading.Event(), threading.Event()
+    rdy, end = f"RUNGPU_READY{n}".encode(), re.compile(rb"RUNGPU_END" + n.encode() + rb":(\d+)\n")
+
+    def reader():
+        while True:
+            blk = os.read(p.stdout.fileno(), 65536)
+            if not blk:
+                break
+            buf.extend(blk)
+            if not ready.is_set() and rdy in buf:
+                ready.set()
+            if ready.is_set() and end.search(_ANSI.sub(b"", bytes(buf[-4096:])).replace(b"\r", b"")):
+                done.set()
+        done.set()
+        ready.set()
+    threading.Thread(target=reader, daemon=True).start()
+    t_end = time.time() + timeout
+    try:
+        p.stdin.write(first.encode() + b"\n")
+        p.stdin.flush()
+        if not ready.wait(min(90, timeout)) or p.poll() is not None:
+            return 255, b"", b"proxy session did not start"
+        p.stdin.write(("\n".join(body) + "\n").encode())
+        p.stdin.close()
+        done.wait(max(1, t_end - time.time()))
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    text = _ANSI.sub(b"", bytes(buf)).replace(b"\r", b"")
+    m = re.search(rb"RUNGPU_BEGIN" + n.encode() + rb"\n([A-Za-z0-9+/=]*)\n([A-Za-z0-9+/=]*)\nRUNGPU_END" + n.encode()
+                  + rb":(\d+)\n", text)
+    if not m:
+        return 255, b"", b"no result from proxy session (timeout or dropped connection)"
+    return int(m.group(3)), base64.b64decode(m.group(1)), base64.b64decode(m.group(2))
+
+
+def proxy_exec(ep, script, files=None, timeout=300):
+    """_proxy_once with retries: the proxy sometimes refuses a new session instantly
+    (measured ~1 in 50, and in bursts right after another session closed), which a short
+    pause cures. A session that started but returned no result is NOT retried here: it may
+    have half-run, so callers (which know whether their command is idempotent) decide."""
+    for attempt in range(5):
+        res = _proxy_once(ep, script, files, timeout)
+        if res[0] == 255 and b"did not start" in res[2] and attempt < 4:
+            time.sleep(2 + 3 * attempt)
+            continue
+        return res
+    return res
+
+
+def proxy_push(ep, tar_argv, dest, chunk=512 * 1024):
+    """Send the output of `tar_argv` to the pod over the SSH proxy and unpack it in
+    `dest`: xz-compress locally, ship in verified chunks (each retried), check the whole."""
+    plain = ["-cf" if t == "-czf" else t for t in tar_argv]     # xz does the compressing
+    p1 = subprocess.Popen(plain, stdout=subprocess.PIPE)
+    x = subprocess.Popen(["xz", "-6", "-T0"], stdin=p1.stdout, stdout=subprocess.PIPE)
+    p1.stdout.close()
+    data = x.stdout.read()
+    x.wait()
+    p1.wait()
+    if p1.returncode or x.returncode:
+        return False
+    total = hashlib.sha256(data).hexdigest()
+    R = f"{rtmp()}/.rungpu-up-{uuid.uuid4().hex[:8]}"
+    nch = max(1, -(-len(data) // chunk))
+    print(f"rungpu: proxy push: {len(data) / 1e6:.2f} MB xz in {nch} chunk(s)", file=sys.stderr)
+    for i in range(nch):
+        part = data[i * chunk:(i + 1) * chunk]
+        want, path = hashlib.sha256(part).hexdigest(), f"{R}/c{i:05d}"
+        for attempt in range(3):
+            rc, out, err = proxy_exec(ep, f"sha256sum {path} | cut -d' ' -f1", files={path: part},
+                                      timeout=240)
+            if rc == 0 and out.decode().strip() == want:
+                break
+            print(f"rungpu: proxy push chunk {i + 1}/{nch} attempt {attempt + 1} failed: rc={rc} "
+                  f"got={out.decode(errors='replace').strip()[:20]!r} err={err[:120]!r}", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
+        else:
+            proxy_exec(ep, f"rm -rf {R}")
+            return False
+    rc, out, _ = proxy_exec(ep, f"cat {R}/c* > {R}/all.xz; sha256sum {R}/all.xz | cut -d' ' -f1; "
+                                f"mkdir -p {shq(dest)} && tar -xJf {R}/all.xz -C {shq(dest)}; rc=$?; "
+                                f"rm -rf {R}; exit $rc")
+    return rc == 0 and out.decode().split()[:1] == [total]
+
+
+def proxy_pull(ep, parent, base, local, chunk=768 * 1024):
+    """Bring `parent/base` back over the SSH proxy (tar.xz on the pod, fetched in verified
+    chunks, whole-file sha256 checked) and unpack it into `local`. -> 0 on success."""
+    X = f"{rtmp()}/.rungpu-dl-{uuid.uuid4().hex[:8]}.xz"
+    r = rssh(ep, f"cd {shq(parent)} && tar -cJf {X} {shq(base)} && stat -c %s {X} && "
+                 f"sha256sum {X} | cut -d' ' -f1")
+    toks = r.stdout.decode().split()
+    if r.returncode or len(toks) < 2:
+        return 1
+    size, sha = int(toks[0]), toks[1]
+    data = bytearray()
+    for off in range(0, size, chunk):
+        want = min(chunk, size - off)
+        for attempt in range(3):
+            c = rssh(ep, f"tail -c +{off + 1} {X} | head -c {chunk} > {X}.c; "
+                         f"sha256sum {X}.c | cut -d' ' -f1 >&2; cat {X}.c", timeout=240)
+            if (c.returncode == 0 and len(c.stdout) == want
+                    and hashlib.sha256(c.stdout).hexdigest() == c.stderr.decode().strip()):
+                data += c.stdout
+                break
+            time.sleep(5 * (attempt + 1))
+        else:
+            rssh(ep, f"rm -f {X} {X}.c")
+            return 1
+    rssh(ep, f"rm -f {X} {X}.c")
+    if hashlib.sha256(data).hexdigest() != sha:
+        return 1
+    return subprocess.run(["tar", "-xJf", "-", "-C", local, "--no-same-owner", "--no-same-permissions"], input=bytes(data)).returncode
+
+
+def rssh(ep, script, timeout=120, input=None):
+    """Run a shell snippet on the pod. Returns CompletedProcess (bytes); a hung
+    ssh is reported as returncode 255 instead of raising. Works over either transport."""
+    refuse_key_leak("a remote command", script, input)
+    if ep.get("kind") == "proxy":
+        s, files = script, None
+        if input is not None:       # script's stdin comes from a file the proxy session writes
+            ipath = f"{rtmp()}/.rungpu-in-{uuid.uuid4().hex[:8]}"
+            files, s = {ipath: input}, f"exec < {ipath}; rm -f {ipath}\n{script}"
+        rc, out, err = proxy_exec(ep, s, files=files, timeout=timeout + 45)
+        return subprocess.CompletedProcess(script, rc, out, err)
+    try:
+        kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
+        return subprocess.run(ssh_cmd(ep) + [script], capture_output=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(script, 255, b"", b"ssh timed out")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def tree_info(src):
+    """Provenance of a synced tree, recorded in run.json."""
+    src = os.path.abspath(os.path.expanduser(src))
+
+    def git(*args):
+        r = subprocess.run(["git", "-C", src, *args], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+    head = git("rev-parse", "HEAD")
+    return {"path": src, "head": head,
+            "uncommitted_files": len((git("status", "--porcelain") or "").splitlines()) if head else None}
+
+
+def push_tree(ep, src, dest, excludes=()):
+    """Copy a local tree to the pod with tar over ssh (nothing needed on the pod
+    but tar). A git checkout sends exactly `git ls-files -co --exclude-standard`,
+    i.e. tracked + untracked-but-not-ignored. `dest` must be an absolute path."""
+    src = os.path.abspath(os.path.expanduser(src))
+    if not os.path.isdir(src):
+        print(f"rungpu: sync source {src} is not a directory", file=sys.stderr)
+        return False
+    refuse_key_in_tree(src)
+    with tempfile.NamedTemporaryFile() as lst:
+        # GNU tar's --exclude only affects the file operands that FOLLOW it, so every exclude goes first
+        tar = ["tar", "-C", src, "--ignore-failed-read", "-czf", "-"] + [f"--exclude={x}" for x in excludes]
+        if os.path.exists(os.path.join(src, ".git")):
+            ls = subprocess.run(["git", "-C", src, "ls-files", "-z", "-co", "--exclude-standard"],
+                                capture_output=True)
+            if ls.returncode:
+                return False
+            lst.write(ls.stdout)
+            lst.flush()
+            tar += ["--null", "-T", lst.name]
+        else:
+            tar += ["--exclude=.git", "."]
+        if ep.get("kind") == "proxy":
+            return proxy_push(ep, tar, dest)
+        if is_win(ep):
+            if rssh(ep, win_mkdir_cmd(dest)).returncode:
+                return False
+            remote = win_untar_cmd(dest)
+        else:
+            remote = f"mkdir -p {shq(dest)} && tar -xzf - -C {shq(dest)}"
+        p1 = subprocess.Popen(tar, stdout=subprocess.PIPE)
+        p2 = subprocess.Popen(ssh_cmd(ep) + [remote], stdin=p1.stdout)
+        p1.stdout.close()
+        r2, r1 = p2.wait(), p1.wait()
+    return r1 == 0 and r2 == 0
+
+
+def pull_path(ep, remote, local, tries=3):
+    """Fetch a remote file or directory into `local` (tar over ssh) and verify
+    EVERY file against a sha256 manifest taken on the pod. -> (ok, nfiles, why)"""
+    win = is_win(ep)
+    if win:
+        parent, base = win_split(remote)
+    else:
+        remote = remote.rstrip("/") or "/"
+        parent, base = os.path.split(remote)
+        parent = parent or "/"
+    os.makedirs(local, exist_ok=True)
+    why = "unknown"
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(5)
+        m = rssh(ep, win_ps(win_manifest_script(parent, base)) if win else "bash -o pipefail -c " + shq(
+            f"cd {shq(parent)} && find {shq(base)} -type f -print0 | sort -z | xargs -0 -r sha256sum"))
+        if m.returncode != 0:
+            why = "remote path missing or unreadable: " + m.stderr.decode(errors="replace").strip()[:200]
+            continue
+        if ep.get("kind") == "proxy":
+            r1, r2 = proxy_pull(ep, parent, base, local), 0
+        else:
+            tarc = f'tar -C {win_q(parent)} -czf - "{base}"' if win else f"tar -C {shq(parent)} -czf - {shq(base)}"
+            p1 = subprocess.Popen(ssh_cmd(ep) + [tarc],
+                                  stdout=subprocess.PIPE)
+            p2 = subprocess.Popen(["tar", "-xzf", "-", "-C", local, "--no-same-owner", "--no-same-permissions"], stdin=p1.stdout)
+            p1.stdout.close()
+            r2, r1 = p2.wait(), p1.wait()
+        lines = m.stdout.decode(errors="replace").splitlines()
+        bad = []
+        for line in lines:
+            h, _, path = line.partition("  ")
+            lp = os.path.join(local, path)
+            if not os.path.isfile(lp) or sha256_file(lp) != h:
+                bad.append(path)
+        if r1 == 0 and r2 == 0 and not bad:
+            return True, len(lines), ""
+        why = f"transfer rc={r1}/{r2}; {len(bad)} of {len(lines)} file(s) missing or corrupt" \
+              + (f", e.g. {bad[0]}" if bad else "")
+    return False, 0, why
+
+
+_CTRL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _tty_safe(b):
+    """The command's output comes from a machine we do not trust: on a terminal, drop control characters (escape
+    sequences can retitle or rewrite the screen). command.log keeps the exact bytes."""
+    return _CTRL.sub(b"?", b)
+
+
+def run_detached(ep, argv, timeout, logpath, rid):
+    """Run argv on the pod detached (survives ssh drops), poll its log into
+    `logpath` while echoing it, and return (exit_code, log_verified).
+    Exit 124 = killed by --timeout."""
+    if is_win(ep):
+        return win_run_detached(ep, argv, timeout, logpath, rid)
+    R = f"{rtmp()}/rungpu-{rid}"
+    cmdline = " ".join(shq(c) for c in argv)
+    outer = f"bash -c {shq(cmdline)}; echo $? > {R}/rc"
+    r = rssh(ep, f"mkdir -p {R}; setsid nohup bash -c {shq(outer)} > {R}/log 2>&1 < /dev/null & "
+                 f"echo $! > {R}/pid")
+    if r.returncode:
+        raise RuntimeError("could not start the command: " + r.stderr.decode(errors="replace")[:200])
+    off = fails = 0
+    killed = False
+    deadline = time.time() + timeout
+    with open(logpath, "wb") as lf:
+        while True:
+            r = rssh(ep, f"d=0; [ -f {R}/rc ] && d=1; tail -c +{off + 1} {R}/log 2>/dev/null; "
+                         f"exit $((d ? 10 : 0))", timeout=60)
+            if r.returncode in (0, 10):
+                fails = 0
+                if r.stdout:
+                    lf.write(r.stdout)
+                    lf.flush()
+                    sys.stdout.buffer.write(_tty_safe(r.stdout) if sys.stdout.isatty() else r.stdout)
+                    sys.stdout.buffer.flush()
+                    off += len(r.stdout)
+                if r.returncode == 10:
+                    break
+            else:
+                fails += 1
+                if fails >= 40:
+                    raise RuntimeError("lost contact with the machine (ssh failing for several minutes)")
+            if time.time() > deadline and not killed:
+                print(f"\nrungpu: --timeout {timeout}s reached, killing the command", file=sys.stderr)
+                rssh(ep, f"P=$(cat {R}/pid); kill -TERM -- -$P 2>/dev/null; sleep 5; "
+                         f"kill -KILL -- -$P 2>/dev/null; [ -f {R}/rc ] || echo 124 > {R}/rc; true")
+                killed = True
+            time.sleep(3)
+    rc = int(rssh(ep, f"cat {R}/rc").stdout.decode().strip() or 1)
+    remote_sha = rssh(ep, f"sha256sum {R}/log | cut -d' ' -f1").stdout.decode().strip()
+    return rc, remote_sha == sha256_file(logpath)
+
+
+def redact_argv(argv):
+    """argv for run.json: the VALUES of --env options (often secrets) are replaced; everything after `--` is kept."""
+    out, hide = [], False
+    for i, t in enumerate(argv):
+        if t == "--":
+            out += argv[i:]
+            break
+        if hide:
+            out.append(t.split("=", 1)[0] + "=<redacted>")
+            hide = False
+        elif re.match(r"^--en(v)?$", t):
+            out.append(t)
+            hide = True
+        elif re.match(r"^--en(v)?=", t):
+            out.append(t.split("=", 1)[0] + "=" + t.split("=", 2)[1] + "=<redacted>")
+        else:
+            out.append(t)
+    return out
+
+
+def emit_result(meta, rungpu_exit):
+    """Last line on stdout, for programs/agents that call rungpu: RUNGPU_RESULT {json}."""
+    print("RUNGPU_RESULT " + json.dumps({
+        "rungpu_exit": rungpu_exit, "command_exit": meta.get("exit_code"), "captured": meta.get("captured"),
+        "error": meta.get("error"), "out": meta.get("out"), "gpu": (meta.get("pod") or {}).get("gpu"),
+        "pod_terminated": meta.get("pod_terminated"), "est_cost_usd": meta.get("est_cost_usd")}),
+        flush=True)
+
+
+def cmd_run(a):
+    """up -> sync -> run -> capture -> terminate, with results kept safe.
+
+    --out DIR receives command.log (full stdout+stderr, hash-checked against the
+    pod's copy), files/ (each --fetch path, every file sha256-verified) and
+    run.json (provenance, timings, cost, verification results).
+    The pod is terminated only once the results are verified here. If capture
+    fails the pod is KEPT (exit 3) so nothing is lost; recover with `rungpu ssh`,
+    then `rungpu down`. Exit: command's code, 124 timeout, 3 capture failed, 1 setup failed.
+    """
+    if not a.command:
+        die("run needs a command after --")
+    if getattr(a, "provider", None) == "ec2":
+        ec2_session()                     # so the AWS credentials are in the leak guard below
+    refuse_key_leak("the command to run or --env", " ".join(a.command), " ".join(a.env or []))
+    for spec in a.sync:
+        refuse_key_in_tree(spec.split(":", 1)[0])
+    out = os.path.abspath(os.path.expanduser(a.out))
+    if os.path.exists(os.path.join(out, "run.json")):
+        die(f"{out}/run.json already exists; use a fresh --out directory")
+    os.makedirs(out, exist_ok=True)
+
+    t0 = time.time()
+    meta = {"argv": redact_argv(sys.argv), "command": a.command, "out": out,
+            "started": datetime.now(timezone.utc).isoformat(), "trees": {}, "fetched": {}}
+
+    def save():
+        meta["elapsed_s"] = round(time.time() - t0)
+        tmp = os.path.join(out, "run.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(meta, f, indent=2, default=str)
+        os.replace(tmp, os.path.join(out, "run.json"))
+
+    try:
+        p = create_pod(a)
+    except SystemExit as e:
+        meta.update(error="no_capacity" if e.code == NO_CAPACITY else "setup_failed",
+                    captured=False, exit_code=None, pod_terminated=not getattr(a, "pod_left_running", False))
+        save()
+        emit_result(meta, e.code)
+        raise
+    ep = p["ep"]
+    meta["pod"] = {"id": p["id"], "name": p["name"], "gpu": p["gpu"], "cloud": p["cloud"],
+                   "transport": p["transport"], "provider": p["provider"], "usd_per_hr": p["hourly"]}
+    started = interrupted = False
+    rc, err = None, None
+    try:
+        for spec in a.sync:
+            src, dest = spec.split(":", 1)
+            meta["trees"][src] = tree_info(src)
+            if not push_tree(ep, src, dest, a.exclude):
+                raise RuntimeError(f"sync {spec} failed")
+        started = True
+        rc, meta["log_verified"] = run_detached(ep, a.command, a.timeout,
+                                                os.path.join(out, "command.log"),
+                                                datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8])
+    except BaseException as e:
+        err = e
+        interrupted = isinstance(e, KeyboardInterrupt)
+        print(f"\nrungpu: {type(e).__name__}: {e}", file=sys.stderr)
+    meta["exit_code"] = rc
+
+    captured = False                        # true only once the log and every --fetch path are verified here
+    if started:
+        captured = True
+        try:
+            for r in a.fetch:
+                ok, n, why = pull_path(ep, r, os.path.join(out, "files"))
+                meta["fetched"][r] = {"ok": ok, "files": n, "error": why}
+                captured &= ok
+                print(f"rungpu: fetch {r}: " + (f"{n} file(s) verified" if ok else f"FAILED ({why})"),
+                      file=sys.stderr)
+        except BaseException as e:
+            captured = False
+            interrupted |= isinstance(e, KeyboardInterrupt)
+            print(f"rungpu: fetch aborted: {type(e).__name__}: {e}", file=sys.stderr)
+        if rc is not None and not meta.get("log_verified"):
+            captured = False
+            print("rungpu: command.log does not match the machine's copy", file=sys.stderr)
+        elif rc is None:
+            captured = False
+    meta["captured"] = captured
+    secs = time.time() - t0
+    if p.get("provider") == "digitalocean":
+        secs = max(secs, 300)               # per-second billing, 5-minute minimum
+    elif p.get("provider") == "ec2":
+        secs = max(secs, 60)                # per-second billing, 1-minute minimum (Linux; Windows unverified)
+    meta["est_cost_usd"] = round(p["hourly"] * secs / 3600, 3)
+
+    keep = started and not captured and not interrupted and not a.discard_on_fail
+    meta["pod_terminated"] = False          # only set True once the provider has really confirmed it below
+    save()
+    if keep:
+        print(f"rungpu: RESULTS NOT FULLY CAPTURED -- machine {p['id']} ({p['name']}) left RUNNING "
+              f"(${p['hourly']:.2f}/hr).\n    inspect: rungpu ssh {p['id']}   then: rungpu down {p['id']}"
+              + "\n    nothing auto-terminates it: `rungpu down` it when done (or `rungpu reap`)",
+              file=sys.stderr)
+        emit_result(meta, 3)
+        sys.exit(3)
+    try:
+        with uninterruptible():
+            terminate(p["id"], p["name"])
+    except SystemExit:
+        meta["error"] = "terminate_failed"
+        save()
+        emit_result(meta, 1)
+        raise
+    meta["pod_terminated"] = True
+    save()
+    print(f"rungpu: results in {out}  (captured={captured}, est. cost ${meta['est_cost_usd']:.3f})",
+          file=sys.stderr)
+    if err is not None and rc is None:
+        code = 130 if interrupted else 1
+    else:
+        code = rc if captured else 3
+    emit_result(meta, code)
+    sys.exit(code)
+
+
+def cmd_down(a):
+    if a.all_prefix:
+        pods = [p for p in list_pods() if p["name"].startswith(a.all_prefix)]
+        if not a.all_prefix.startswith(GUARD):
+            die(f"prefix must start with {GUARD!r}")
+    else:
+        pods = [resolve(r) for r in a.pods]
+    for p in pods:
+        terminate_id(p["id"])
+        print(f"terminated {p['id']} {p['name']}")
+    if not pods:
+        print("nothing to terminate")
+
+
+def cmd_reap(a):
+    n = 0
+    for p in list_pods():
+        m = age_min(p)
+        if m is None:
+            print(f"age unknown, NOT reaped: {p['id']} {p['name']} (check it with `rungpu ls`)", file=sys.stderr)
+            continue
+        if m >= a.older_than:
+            if a.dry_run:
+                print(f"would terminate {p['id']} {p['name']} ({m:.0f}m)")
+            else:
+                terminate_id(p["id"])
+                print(f"terminated {p['id']} {p['name']} ({m:.0f}m)")
+            n += 1
+    if not n:
+        print("nothing older than %dm" % a.older_than)
+    if LIST_FAILED:
+        print("INCOMPLETE: not listed (so not reaped): " + ", ".join(LIST_FAILED), file=sys.stderr)
+        sys.exit(1)
+
+
+def ssh_argv(pod):
+    ep = ssh_endpoint(pod) or proxy_endpoint(pod)
+    if not ep:
+        die(f"{pod['name']} has no SSH endpoint yet (status {pod.get('status')})")
+    return ep, ["-p", str(ep["port"])] + SSH_OPTS + [ep_target(ep)]
+
+
+def cmd_ssh(a):
+    ep, args = ssh_argv(resolve(a.pod))
+    if ep["kind"] == "proxy":      # interactive shell only; commands go through proxy_exec
+        if a.command:
+            rc, out, err = proxy_exec(ep, " ".join(shlex.quote(c) for c in a.command))
+            sys.stdout.buffer.write(out)
+            sys.stderr.buffer.write(err)
+            sys.exit(rc)
+        os.execvp("ssh", ["ssh", "-tt"] + args)
+    os.execvp("ssh", ["ssh"] + args + a.command)
+
+
+def cmd_vast_setup(a):
+    """One-time Vast setup: register the local ssh PUBLIC key with the account (instances
+    get the account's keys) and show the balance. Nothing secret is printed or sent."""
+    pub = open(resolve_pubkey(a.pubkey)).read().strip()
+    parts = pub.split()
+    if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-", "sk-")):
+        die(f"{a.pubkey} does not look like an ssh public key")
+    have = vapi("GET", "/ssh/")
+    if parts[1] in json.dumps(have):
+        print("ssh public key already registered with Vast")
+    else:
+        vapi("POST", "/ssh/", {"ssh_key": pub})
+        print("ssh public key registered with Vast")
+    u = vapi("GET", "/users/current/") or {}
+    # Vast reports prepaid funds as "credit" and card-billed funds as "balance" (credit-only
+    # accounts show balance 0 with credit > 0); either can pay for instances.
+    nums = {k: u.get(k) for k in ("credit", "balance")}
+    ok = {k: v for k, v in nums.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if ok:
+        total = sum(ok.values())
+        print("Vast funds: $%.2f (%s)" % (total, ", ".join(f"{k} ${v:.2f}" for k, v in ok.items())))
+        if total < 1:
+            print("warning: funds under $1, instances will not start")
+    else:
+        print("Vast funds: unknown")
+
+
+def cmd_quickpod_setup(a):
+    """Read-only QuickPod check: the key is accepted (pods:read), offers are visible. Creates nothing."""
+    pods = qp_pods()
+    mine = [p for p in pods if qp_name(p).startswith(GUARD) and not p.get("destroyed")]
+    print(f"QuickPod key accepted (pods:read): {len(pods)} GPU pod record(s) on the account, "
+          f"{len(mine)} named {GUARD}*")
+    offers = qp_offers("any", 1, 1000.0, 1, 0, None, None, 0, 0)
+    if offers:
+        print(f"{len(offers)} rentable on-demand 1-GPU offers; cheapest ${float(offers[0]['hourly_cost']):.3f}/hr "
+              f"({offers[0].get('gpu_type')})")
+    print("The pods:write scope (create/destroy) can only be proven by creating a pod; rungpu does not do that here.")
+    print("Add your ssh PUBLIC key in the QuickPod console (Settings -> Keys): the API cannot do it with an API "
+          "key, and rungpu cannot check it. New pods get the keys that are registered at creation time.")
+
+
+def cmd_sync(a):
+    ep, _ = ssh_argv(resolve(a.pod))
+    sys.exit(0 if push_tree(ep, a.src, a.dest, a.exclude) else 1)
+
+
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CUDA_VER = re.compile(r"^\d+(\.\d+)?$")
+
+
+def validate_args(a):
+    """Reject a bad command line BEFORE any machine is rented (a typo should not cost a spin-up)."""
+    for kv in getattr(a, "env", None) or []:
+        name, eq, val = kv.partition("=")
+        if not eq or not _ENV_NAME.match(name):
+            die(f"--env wants NAME=VALUE (NAME: letters, digits, _), got {name!r}")
+        if getattr(a, "provider", "runpod") in ("vast", "any") and re.search(r"[\s'\"\\]", val):
+            die(f"--env {name}: on Vast the value may not contain spaces, quotes or backslashes "
+                f"(Vast takes the variables as docker options); put it in the command instead")
+    if not getattr(a, "image", None) and getattr(a, "provider", "runpod") not in ("digitalocean", "ec2"):
+        die("--image is required (a Docker image, e.g. runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04)")
+    for opt in ("min_cuda", "max_cuda"):
+        v = getattr(a, opt, None)
+        if v and not _CUDA_VER.match(str(v)):
+            die(f"--{opt.replace('_', '-')} wants a version like 12.4, got {v!r}")
+    for spec in getattr(a, "sync", None) or []:
+        src, colon, dest = spec.partition(":")
+        if not colon or not src or not (dest.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", dest)):
+            die(f"--sync wants LOCAL_DIR:/absolute/remote/dir, got {spec!r}")
+        if not os.path.isdir(os.path.expanduser(src)):
+            die(f"--sync: {src} is not a directory")
+    seen = {}
+    for r in getattr(a, "fetch", None) or []:
+        base = re.split(r"[\\/]", r.rstrip("/\\"))[-1]
+        if not base:
+            die(f"--fetch wants a file or directory path, got {r!r}")
+        if base in seen:
+            die(f"--fetch {r!r} and {seen[base]!r} would both be stored as files/{base}; fetch a common parent instead")
+        seen[base] = r
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=f"rungpu {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("gpus", help="list GPU types with availability, cheapest first")
+    s.add_argument("--cloud", choices=["secure", "community", "any"], default="secure")
+    s.add_argument("--vendor", help="NVIDIA or AMD")
+    s.add_argument("--min-mem", type=int, default=0, help="min VRAM in GB")
+    s.add_argument("--min-cuda", metavar="X.Y", help="only stock on hosts with at least this CUDA version")
+    s.add_argument("--max-cuda", metavar="X.Y", help="only stock on hosts with at most this CUDA version")
+    s.add_argument("--provider", choices=PROVIDERS + ["any"], default="runpod")
+    s.add_argument("--max-price", type=float, help="only offers up to this $/hr")
+    s.add_argument("--min-reliability", type=float, default=0.95, help="Vast host reliability floor")
+    s.add_argument("--min-inet-down", type=float, default=50, help="Vast/QuickPod host download speed floor")
+    s.add_argument("--qp-min-reliability", type=float, default=80.0, help="QuickPod host reliability floor, percent")
+    s.add_argument("--region", action="append", metavar="REGION", help="EC2 only: region(s) to show")
+    s.add_argument("--ec2-os", choices=["linux", "windows"], default="linux", help="EC2 only: price for this OS")
+    s.set_defaults(f=cmd_gpus)
+
+    s = sub.add_parser("ls", help="list rungpu-* machines")
+    s.add_argument("--prefix")
+    s.add_argument("--provider", choices=PROVIDERS, help="list only this provider")
+    s.set_defaults(f=cmd_ls)
+
+    def pod_args(s):
+        s.add_argument("--prefix", required=True, help="e.g. rungpu-myproject-")
+        s.add_argument("--task", default="test")
+        s.add_argument("--gpu", required=True, action="append",
+                       help="GPU type id or unique substring; repeat for alternatives (tried in order)")
+        s.add_argument("--fallback-any", action="store_true",
+                       help="after the --gpu choices, accept any other suitable GPU that fits --max-price "
+                            "(cheapest first; see --vendor/--min-mem/--avoid)")
+        s.add_argument("--vendor", default="nvidia", help="vendor for --fallback-any (default nvidia)")
+        s.add_argument("--min-mem", type=int, default=0, metavar="GB", help="min VRAM for --fallback-any")
+        s.add_argument("--avoid", action="append", metavar="SUBSTR",
+                       help="skip GPU ids containing this in --fallback-any (default: MIG)")
+        s.add_argument("--image", help="Docker image to run (required, except on DigitalOcean and EC2, which ignore it)")
+        s.add_argument("--provider", choices=PROVIDERS + ["any"], default="runpod",
+                       help="where to rent: runpod (default), vast (vast.ai marketplace), digitalocean "
+                            "(GPU droplets, any region), quickpod (quickpod.io marketplace; never part of "
+                            "any), ec2 (Amazon EC2, Linux or Windows; never part of any), "
+                            "or any (RunPod+Vast+DigitalOcean, ranked by price; a provider without a key "
+                            "file is skipped)")
+        s.add_argument("--do-image", metavar="SLUG",
+                       help="DigitalOcean only: droplet image slug (default gpu-amd-base for AMD, "
+                            "gpu-h100x1-base for NVIDIA); --image is a Docker image and is ignored there")
+        s.add_argument("--pubkey", default=DEFAULT_PUBKEY,
+                       help="ssh PUBLIC key file. DigitalOcean: must already be registered in the account (referenced "
+                            "by fingerprint); EC2 Windows: authorized on the instance. Default ~/.ssh/id_rsa.pub, "
+                            "else id_ed25519.pub. Other providers use the keys saved in your account instead")
+        s.add_argument("--region", action="append", metavar="REGION",
+                       help="EC2 only: AWS region to launch in; repeat for alternatives (tried cheapest "
+                            "first, then in the order given). Default: ~/.config/rungpu/ec2/config, else the SDK's region")
+        s.add_argument("--ec2-os", choices=["linux", "windows"], default="linux",
+                       help="EC2 only: linux (Ubuntu + NVIDIA driver, user ubuntu) or windows (Windows Server "
+                            "with a preinstalled NVIDIA Gaming/GRID driver, user Administrator, ssh via OpenSSH)")
+        s.add_argument("--ec2-ami", metavar="AMI",
+                       help="EC2 only: ami-... id, /aws/... SSM parameter, or name:GLOB (newest Amazon-owned "
+                            "image with that name)")
+        s.add_argument("--min-reliability", type=float, default=0.95,
+                       help="Vast only: minimum host reliability score (default 0.95)")
+        s.add_argument("--min-inet-down", type=float, default=50,
+                       help="Vast/QuickPod only: minimum host download speed (default 50)")
+        s.add_argument("--qp-template", metavar="UUID",
+                       help="QuickPod only: create the pod from this template (default: the public ssh-mode template "
+                            "that runs --image, else --image as a plain container)")
+        s.add_argument("--qp-min-reliability", type=float, default=80.0,
+                       help="QuickPod only: minimum host reliability, in percent (default 80; hosts show 79-93)")
+        s.add_argument("--max-price", type=float, required=True, help="hard cap, $/hr")
+        s.add_argument("--count", type=int, default=1)
+        s.add_argument("--cloud", choices=["secure", "community", "any"], default="secure")
+        s.add_argument("--disk", type=int, default=50, help="container disk GB")
+        s.add_argument("--min-cuda", metavar="X.Y",
+                       help="lowest host CUDA version; set to the image's CUDA (e.g. 12.8)")
+        s.add_argument("--max-cuda", metavar="X.Y",
+                       help="highest host CUDA version (e.g. 12.6 to avoid CUDA 13 hosts that dropped "
+                            "Pascal/Volta); only hosts whose version is in [--min-cuda, --max-cuda]")
+        s.add_argument("--env", action="append", default=[], metavar="K=V")
+        s.add_argument("--wait", type=int, default=600, help="seconds to wait for SSH")
+        s.add_argument("--wait-for-capacity", type=int, default=0, metavar="SEC",
+                       help="if the GPU is out of stock, keep polling up to SEC seconds, then "
+                            "start (exit 4 if it never appears; nothing billed)")
+        s.add_argument("--poll-interval", type=int, default=10, metavar="SEC",
+                       help="seconds between stock checks while waiting (default 10; API allows 180/min)")
+        s.add_argument("--vast-poll-interval", type=int, default=120, metavar="SEC",
+                       help="while waiting, search Vast at most this often (default 120; each search "
+                            "reads 200 rows of Vast's daily quota)")
+        s.add_argument("--transport", choices=["auto", "direct", "proxy"], default="auto",
+                       help="auto: direct ssh, or the SSH proxy if the host has no public port; "
+                            "direct: drop such hosts and retry; proxy: always the proxy (default auto)")
+        s.add_argument("--ssh-grace", type=int, default=60, metavar="SEC",
+                       help="seconds a RUNNING machine may lack a direct ssh port before falling back "
+                            "to the proxy (auto) or being dropped (direct) (default 60)")
+        s.add_argument("--host-retries", type=int, default=3,
+                       help="extra hosts to try when one has no direct ssh (default 3)")
+        s.add_argument("--keep", action="store_true",
+                       help="do not terminate if the machine fails to become ready (it then bills until YOU run `rungpu down`)")
+
+    s = sub.add_parser("up", help="create a machine and wait for SSH; prints JSON. NOTHING destroys it: run `rungpu down` when done")
+    pod_args(s)
+    s.set_defaults(f=cmd_up)
+
+    s = sub.add_parser("run", help="up, sync, run command, fetch, then terminate (kept, exit 3, if the results could not be captured)")
+    pod_args(s)
+    s.add_argument("--out", required=True, metavar="DIR",
+                   help="local results dir (new): command.log, files/, run.json")
+    s.add_argument("--sync", action="append", default=[], metavar="LOCAL:/abs/REMOTE",
+                   help="copy a local tree to the machine first (git trees honour .gitignore)")
+    s.add_argument("--fetch", action="append", default=[], metavar="/abs/REMOTE",
+                   help="machine file/dir to bring back into DIR/files (sha256-verified)")
+    s.add_argument("--exclude", action="append", default=[])
+    s.add_argument("--discard-on-fail", action="store_true",
+                   help="terminate the machine even if results could not be captured")
+    s.add_argument("--timeout", type=int, required=True, metavar="SEC",
+                   help="kill the command after this long (exit 124)")
+    s.add_argument("command", nargs=argparse.REMAINDER, help="-- cmd args...")
+    s.set_defaults(f=cmd_run)
+
+    s = sub.add_parser("down", help="terminate machines by id/name-prefix, or --all-prefix")
+    s.add_argument("pods", nargs="*")
+    s.add_argument("--all-prefix", metavar="PREFIX")
+    s.set_defaults(f=cmd_down)
+
+    s = sub.add_parser("reap", help="terminate rungpu-* machines older than N minutes")
+    s.add_argument("--older-than", type=int, required=True, metavar="MIN")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(f=cmd_reap)
+
+    s = sub.add_parser("ssh", help="ssh to a machine (or run a command)")
+    s.add_argument("pod")
+    s.add_argument("command", nargs="*")
+    s.set_defaults(f=cmd_ssh)
+
+    s = sub.add_parser("do-setup", help="check the DigitalOcean token and ssh key (creates no droplet; may register your public ssh key)")
+    s.add_argument("--pubkey", default=DEFAULT_PUBKEY)
+    s.set_defaults(f=cmd_do_setup)
+
+    s = sub.add_parser("ec2-setup", help="check AWS credentials (via the AWS SDK), quotas, key pair, "
+                                         "security group and AMIs; launches nothing")
+    s.add_argument("--region", action="append", metavar="REGION")
+    s.add_argument("--profile", "--ec2-profile", dest="profile", metavar="NAME",
+                   help="AWS profile name (default: RUNGPU_EC2_PROFILE, the saved config, then the SDK's own chain)")
+    s.add_argument("--pubkey", default=DEFAULT_PUBKEY, help="ssh PUBLIC key to import as the key pair")
+    s.add_argument("--create", action="store_true",
+                   help=f"import the key pair {EC2_KEY_NAME!r} and create the ssh-only security group "
+                        f"{EC2_SG_NAME!r} where missing")
+    s.add_argument("--ssh-cidr", default="0.0.0.0/0", help="source range for tcp/22 in the new security group")
+    s.add_argument("--enable", action="store_true",
+                   help=f"write {EC2_CONF} (profile + regions) so ls/down/reap include EC2")
+    s.set_defaults(f=cmd_ec2_setup)
+
+    s = sub.add_parser("quickpod-setup", help="read-only QuickPod check: key accepted, offers visible")
+    s.set_defaults(f=cmd_quickpod_setup)
+
+    s = sub.add_parser("vast-setup", help="register your ssh public key with Vast and show the balance")
+    s.add_argument("--pubkey", default=DEFAULT_PUBKEY)
+    s.set_defaults(f=cmd_vast_setup)
+
+    s = sub.add_parser("sync", help="copy a local dir to the machine (tar over ssh)")
+    s.add_argument("pod")
+    s.add_argument("src")
+    s.add_argument("dest")
+    s.add_argument("--exclude", action="append", default=[],
+                   help="extra tar exclude pattern (repeatable); .git and each git tree's .gitignore are always honoured")
+    s.set_defaults(f=cmd_sync)
+
+    for name in ("gpus", "ls", "up", "run", "down", "reap", "ssh", "sync"):
+        sub.choices[name].add_argument("--ec2-profile", metavar="NAME",
+                                       help="EC2 only: AWS profile name (default: RUNGPU_EC2_PROFILE, the profile saved by "
+                                            "`ec2-setup --enable`, then the AWS SDK's own chain / AWS_PROFILE)")
+    a = ap.parse_args()
+    global EC2_PROFILE_ARG
+    EC2_PROFILE_ARG = getattr(a, "ec2_profile", None) or getattr(a, "profile", None)
+    if a.cmd == "run" and a.command[:1] == ["--"]:
+        a.command = a.command[1:]
+    if a.cmd == "down" and not a.pods and not a.all_prefix:
+        die("down needs machine ids/names or --all-prefix")
+    if a.cmd in ("up", "run"):
+        validate_args(a)
+
+    def on_signal(*_):                  # closing the terminal (HUP), `kill` (TERM) and Ctrl-\ (QUIT) all clean up like Ctrl-C
+        raise KeyboardInterrupt()
+    for name in ("SIGTERM", "SIGHUP", "SIGQUIT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
+    try:
+        a.f(a)
+    except KeyboardInterrupt:
+        print("\nrungpu: interrupted; a machine may still be running: check with `rungpu ls`", file=sys.stderr)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
