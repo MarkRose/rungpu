@@ -5,6 +5,9 @@
 * Vast: `run` and `up` now send `--min-mem` with the offer search, as `gpus` already did. The search returns only the
   cheapest offers, so under a high `--max-price` the small cards filled the result and a named `--gpu` such as an RTX 4090
   was reported as "no candidate" although `gpus` listed it. Pass `--min-mem` to reach the larger cards.
+* Vast: when an instance never accepts the ssh login, the "not ready after N s" error now gives the last ssh error (for
+  example `Connection refused` from Vast's relay when the instance's sshd never started), or says that the instance never
+  ran or had no ssh port.
 
 ## 0.1.0 (2026-12-10)
 

@@ -2512,7 +2512,8 @@ def vast_await_ssh(a, pid):
             raise RuntimeError(f"Vast instance went to {v.get('actual_status')}: "
                                f"{str(v.get('status_msg') or '')[:200]}")
         time.sleep(10)
-    raise RuntimeError(f"not ready after {a.wait}s")
+    err = " ".join(SSH_LAST_ERR.split())[-300:]
+    raise RuntimeError(f"not ready after {a.wait}s" + (f" (last ssh error: {err})" if err else " (the instance never ran or had no ssh port)"))
 
 
 def await_ssh(a, pid):
